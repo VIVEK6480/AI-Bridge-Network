@@ -1,0 +1,26 @@
+# Python virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Generated output files (ignore if not required for submission)
+task2_output.json
+task3_output.json
+task4_output.json
+
+# Generated detection output (ignore if not required)
+task4_output/
+
+# Node.js
+node_modules/
+Frontend/node_modules/
+
+# Build output
+Frontend/.next/
+Frontend/out/
