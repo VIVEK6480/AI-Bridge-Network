@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard, PackagePlus, ScanLine, HeartHandshake, History, UserRound, LogOut, Bell, Search,
   ArrowUpRight, CheckCircle2, Truck, Leaf, Menu, X, ChevronRight, CircleHelp, ShieldCheck, Activity, Boxes,
-  GitMerge, Phone, MapPin, CalendarClock, Building2, Clock, Camera, Trash2
+  GitMerge, Phone, MapPin, CalendarClock, Building2, Clock, Camera, Trash2, RefreshCw
 } from 'lucide-react';
 
 type Role = 'donor' | 'ngo' | 'admin';
@@ -24,10 +24,36 @@ const ITEM_TO_CATEGORY: Record<string, string> = Object.fromEntries(Object.entri
 const CAT_COLORS: Record<string, string> = { Clothing: '#F26B1D', Food: '#0F9D8A', Books: '#2F5BEA', Electronics: '#7C3AED', Other: '#94A3B8' };
 const STATUS_COLORS: Record<string, string> = { Pending: '#F59E0B', Approved: '#2F5BEA', Scheduled: '#7C3AED', Completed: '#0F9D8A', Rejected: '#E11D48' };
 
+// ---- Units ----
+const UNITS = ['pcs', 'kg', 'g', 'litre', 'ml', 'packets', 'boxes', 'pairs', 'sets', 'dozen'];
+
+// item choose karte hi sahi unit auto-select ho
+const DEFAULT_UNIT: Record<string, string> = {
+  Rice: 'kg', 'Wheat Flour': 'kg', 'Pulses (Dal)': 'kg', Sugar: 'kg', Salt: 'kg', 'Dry Fruits': 'kg',
+  'Cooking Oil': 'litre', 'Water Bottles': 'pcs',
+  'Packaged Food': 'packets', 'Canned Food': 'pcs', 'Baby Food': 'packets',
+  Shoes: 'pairs', 'Stationery Kits': 'sets', 'First Aid Kits': 'boxes',
+};
+const unitFor = (item: string) => DEFAULT_UNIT[item] || 'pcs';
+// API se unit kisi bhi shape me aaye (purani donations me nahi hoga -> pcs)
+const getUnit = (o: any): string => o?.unit || o?.quantityUnit || o?.quantity_unit || 'pcs';
+
+// Fallback: agar API abhi unit wapas nahi bhejti, to is browser se bani donations ka unit yaad rakho.
+const UNIT_STORE = 'aibridge:donation-units';
+const readUnits = (): Record<string, string> => { try { return JSON.parse(localStorage.getItem(UNIT_STORE) || '{}'); } catch { return {}; } };
+const saveUnit = (key: string, u: string) => { try { const m = readUnits(); m[key] = u; localStorage.setItem(UNIT_STORE, JSON.stringify(m)); } catch { /* storage unavailable */ } };
+const removeUnit = (key: string) => { try { const m = readUnits(); delete m[key]; localStorage.setItem(UNIT_STORE, JSON.stringify(m)); } catch { /* storage unavailable */ } };
+const getDonationUnit = (d: any): string => d?.unit || d?.quantityUnit || d?.quantity_unit || (d?.id != null ? readUnits()[`d:${d.id}`] : '') || 'pcs';
+const fmtQty = (q: unknown, u?: string) => `${q ?? 0} ${u || 'pcs'}`;
+
 const CSS = `
 @import url('https://fonts.googleapis.com/css2?family=Barlow:wght@500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
-.dd{--ink:#0E1726;--ink2:#16233A;--canvas:#EDF0F4;--line:#D9DFE7;--muted:#5B6779;--orange:#F26B1D;--teal:#0F9D8A;--blue:#2F5BEA;
+.dd{box-sizing:border-box;width:100%;min-width:0;--ink:#0E1726;--ink2:#16233A;--canvas:#EDF0F4;--line:#D9DFE7;--muted:#5B6779;--orange:#F26B1D;--teal:#0F9D8A;--blue:#2F5BEA;
 font-family:'IBM Plex Sans',system-ui,sans-serif;background:var(--canvas);color:var(--ink)}
+.dd *{box-sizing:border-box}
+.dd main{width:0;min-width:0;flex:1 1 auto}
+.dd main>div{width:100%;max-width:none}
+@media(max-width:640px){.dd main>div{padding:12px}.dd .panel{border-radius:9px}}
 .dd .dh{font-family:'Barlow',sans-serif;letter-spacing:-.01em}
 .dd .panel{background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 1px 0 rgba(14,23,38,.04)}
 .dd .field{width:100%;border:1px solid var(--line);background:#fff;border-radius:8px;padding:.65rem .85rem;font-size:.875rem;color:var(--ink);outline:none}
@@ -83,6 +109,10 @@ export default function DonorDashboard() {
   const [itemName, setItemName] = useState('');
   const [customItem, setCustomItem] = useState('');
   const [quantity, setQuantity] = useState('1');
+  const [unit, setUnit] = useState('pcs');
+  // ---- edit donation ----
+  const [editTarget, setEditTarget] = useState<any | null>(null);
+  const [editForm, setEditForm] = useState({ itemName: '', customItem: '', quantity: '1', unit: 'pcs', condition: 'Good', pickupAddress: '', pickupDate: '' });
   const [condition, setCondition] = useState('Good');
   const [pickupAddress, setPickupAddress] = useState('');
   const [pickupDate, setPickupDate] = useState('');
@@ -101,6 +131,14 @@ export default function DonorDashboard() {
   const [scanPreview, setScanPreview] = useState<string | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
   const [scanResult, setScanResult] = useState<any | null>(null);
+  const [scanMode, setScanMode] = useState<'upload' | 'camera' | 'speech'>('upload');
+  const [cameraActive, setCameraActive] = useState(false);
+  const [speechActive, setSpeechActive] = useState(false);
+  const [speechTranscript, setSpeechTranscript] = useState('');
+  const [speechBusy, setSpeechBusy] = useState(false);
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const speechRecognitionRef = useRef<any>(null);
 
   // ---- Matches panel state ----
   const [matchSearch, setMatchSearch] = useState('');
@@ -136,7 +174,7 @@ export default function DonorDashboard() {
       const response = await fetch(`${API_BASE}/api/donations`, { credentials: 'include' });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.message || 'Could not load your donations.');
-      setDonations(Array.isArray(data.donations) ? data.donations : []);
+      setDonations((Array.isArray(data.donations) ? data.donations : []).map((d: any) => ({ ...d, unit: getDonationUnit(d) })));
       setLastSync(new Date());
     } catch (e) { if (!silent) setNotice({ type: 'error', text: e instanceof Error ? e.message : 'Could not load donations.' }); }
   }
@@ -168,10 +206,11 @@ export default function DonorDashboard() {
       if (!response.ok) throw new Error(data.message || 'Could not load NGO requests.');
       const requests = Array.isArray(data.requests) ? data.requests : [];
       // Keep the original API row intact while making the contact number
-      // available consistently to the Matches card.
+      // and unit available consistently to the cards.
       setNgoRequests(requests.map((request: any) => ({
         ...request,
         ngoPhone: getNgoPhone(request),
+        unit: getUnit(request),
       })));
     } catch (e) { if (!silent) setNotice({ type: 'error', text: e instanceof Error ? e.message : 'Could not load NGO requests.' }); }
     finally { if (!silent) setNgoLoading(false); }
@@ -186,7 +225,7 @@ export default function DonorDashboard() {
     return () => clearInterval(t);
   }, [user]);
 
-  // ---- Matches: a donor donation and an NGO request for the same item ----
+  // ---- Matches: a donor donation and an NGO request for the same item (and same unit) ----
   const matches = useMemo(() => {
     const out: any[] = [];
     donations.forEach(d => {
@@ -194,10 +233,13 @@ export default function DonorDashboard() {
       ngoRequests.forEach(r => {
         if (Number(r.remainingQuantity) <= 0) return;
         if (norm(d.itemName) !== norm(r.itemName)) return;
+        // kg vs pcs jaisi alag units match nahi honi chahiye
+        if (getUnit(d) !== getUnit(r)) return;
         const key = `${d.id}:${r.id}`;
         const saved = d.schedule && (!d.schedule.requestId || String(d.schedule.requestId) === String(r.id)) ? d.schedule : null;
         out.push({
           key, donation: d, request: r,
+          unit: getUnit(d),
           matchedQty: Math.min(Number(d.quantity) || 0, Number(r.remainingQuantity) || 0),
           schedule: saved || schedules[key] || null,
         });
@@ -248,7 +290,7 @@ export default function DonorDashboard() {
           parsedTime.setHours(hours, minutes || 0, 0, 0);
           return ` at ${parsedTime.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })}`;
         })();
-        const message = `${match.request?.ngoName || 'NGO'} · ${match.donation?.itemName || match.request?.itemName || 'Donation'} · ${completed ? 'Marked received' : `${pickupDateLabel}${pickupTimeLabel}`}`;
+        const message = `${match.request?.ngoName || 'NGO'} · ${match.donation?.itemName || match.request?.itemName || 'Donation'} (${fmtQty(match.matchedQty, getUnit(match.donation))}) · ${completed ? 'Marked received' : `${pickupDateLabel}${pickupTimeLabel}`}`;
         return {
           id: `${match.key}:${schedule.id || schedule.status || schedule.sentAt || ''}:${completed ? 'completed' : ''}`,
           title,
@@ -303,7 +345,6 @@ export default function DonorDashboard() {
 
   const pending = donations.filter(d => d.status === 'Pending').length;
   const completed = donations.filter(d => d.status === 'Completed').length;
-  const totalUnits = donations.reduce((s, d) => s + (Number(d.quantity) || 0), 0);
   const spark = analytics.months.map(m => m.count);
 
   useEffect(() => { if (user && section === 'NGO Requests') void loadNgoRequests(); }, [user, section]);
@@ -323,10 +364,12 @@ export default function DonorDashboard() {
     try {
       const response = await fetch(`${API_BASE}/api/donor/ngo-requests/${encodeURIComponent(selectedRequest.id)}/donate`, {
         method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ quantity: qty, pickupAddress: requestPickupAddress.trim(), pickupDate: requestPickupDate }),
+        body: JSON.stringify({ quantity: qty, unit: getUnit(selectedRequest), pickupAddress: requestPickupAddress.trim(), pickupDate: requestPickupDate }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.message || 'Could not submit this donation.');
+      const needDonationId = data.donation?.id ?? data.id ?? data.donationId;
+      if (needDonationId != null) saveUnit(`d:${needDonationId}`, getUnit(selectedRequest));
       setSelectedRequest(null); setRequestDonateQuantity('1'); setRequestPickupAddress(''); setRequestPickupDate('');
       await Promise.all([loadNgoRequests(), fetchDonations(true)]);
       setNotice({ type: 'success', text: data.message || 'Donation pledged successfully. It is awaiting review.' });
@@ -395,15 +438,130 @@ export default function DonorDashboard() {
     finally { setScanBusy(false); }
   }
 
+  async function startCamera() {
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access is not supported in this browser.');
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+      cameraStreamRef.current = stream;
+      if (cameraVideoRef.current) {
+        cameraVideoRef.current.srcObject = stream;
+        await cameraVideoRef.current.play();
+      }
+      setCameraActive(true);
+      setScanMode('camera');
+      setNotice(null);
+    } catch (error) {
+      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not start the camera. Please allow camera permission.' });
+    }
+  }
+
+  function stopCamera() {
+    cameraStreamRef.current?.getTracks().forEach(track => track.stop());
+    cameraStreamRef.current = null;
+    if (cameraVideoRef.current) cameraVideoRef.current.srcObject = null;
+    setCameraActive(false);
+  }
+
+  async function captureCameraFrame() {
+    const video = cameraVideoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setNotice({ type: 'error', text: 'Camera is not ready yet. Please wait and try again.' });
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const image = canvas.toDataURL('image/jpeg', 0.86);
+    setScanPreview(image);
+    setScanResult(null);
+    setScanBusy(true);
+    setNotice(null);
+    stopCamera();
+    try {
+      const response = await fetch(`${API_BASE}/api/scan`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image }), signal: AbortSignal.timeout(45000) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Could not analyze the captured image.');
+      setScanResult(data.result);
+    } catch (error) {
+      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not analyze the captured image.' });
+    } finally { setScanBusy(false); }
+  }
+
+  function startSpeechRecognition() {
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setNotice({ type: 'error', text: 'Speech recognition is not supported in this browser. Please use Chrome or Edge.' });
+      return;
+    }
+    const recognition = new SpeechRecognition();
+    recognition.lang = 'en-IN';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.onresult = (event: any) => {
+      let transcript = '';
+      for (let i = 0; i < event.results.length; i++) transcript += event.results[i][0].transcript + ' ';
+      setSpeechTranscript(transcript.trim());
+    };
+    recognition.onerror = (event: any) => {
+      setSpeechActive(false);
+      setNotice({ type: 'error', text: event.error === 'not-allowed' ? 'Microphone permission was denied.' : 'Speech recognition stopped. Please try again.' });
+    };
+    recognition.onend = () => setSpeechActive(false);
+    speechRecognitionRef.current = recognition;
+    try { recognition.start(); setSpeechActive(true); setScanMode('speech'); setNotice(null); }
+    catch { setNotice({ type: 'error', text: 'Speech recognition could not start. Please try again.' }); }
+  }
+
+  function stopSpeechRecognition() {
+    try { speechRecognitionRef.current?.stop(); } catch { /* already stopped */ }
+    setSpeechActive(false);
+  }
+
+  async function processSpeechDonation() {
+    const transcript = speechTranscript.trim();
+    if (transcript.length < 4) {
+      setNotice({ type: 'error', text: 'Please speak your donation details first.' });
+      return;
+    }
+    setSpeechBusy(true);
+    setNotice(null);
+    try {
+      const response = await fetch(`${API_BASE}/api/scan/speech`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript }), signal: AbortSignal.timeout(45000) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Could not understand the donation details.');
+      const result = data.result;
+      setScanResult(result);
+      setScanPreview(null);
+      applyScanResultToDonation(result);
+      setNotice({ type: 'success', text: 'Voice details understood and filled into the donation form. Review the details and complete pickup information.' });
+    } catch (error) {
+      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not process speech.' });
+    } finally { setSpeechBusy(false); }
+  }
+
+  function applyScanResultToDonation(result: any) {
+    const known = ITEM_TO_CATEGORY[result.itemName];
+    if (known) { setItemName(result.itemName); setCustomItem(''); }
+    else { setItemName('Others'); setCustomItem(result.customName || result.itemName || ''); }
+    if (['New', 'Like new', 'Good', 'Fair'].includes(result.condition)) setCondition(result.condition);
+    setQuantity(String(Math.max(1, Math.min(10000, Math.round(Number(result.quantity) || 1)))));
+    setUnit(result.unit && UNITS.includes(result.unit) ? result.unit : unitFor(result.itemName));
+    if (result.pickupAddress) setPickupAddress(String(result.pickupAddress).slice(0, 300));
+    if (result.pickupDate) setPickupDate(result.pickupDate);
+    setSection('Donate Items');
+  }
+
+  useEffect(() => () => {
+    cameraStreamRef.current?.getTracks().forEach(track => track.stop());
+    try { speechRecognitionRef.current?.stop(); } catch { /* cleanup */ }
+  }, []);
+
   function useScanResult() {
     if (!scanResult) return;
-    const known = ITEM_TO_CATEGORY[scanResult.itemName];
-    if (known) { setItemName(scanResult.itemName); setCustomItem(''); }
-    else { setItemName('Others'); setCustomItem(scanResult.customName || scanResult.itemName || ''); }
-    if (['New', 'Like new', 'Good', 'Fair'].includes(scanResult.condition)) setCondition(scanResult.condition);
-    setQuantity(String(Math.max(1, Math.min(10000, Math.round(Number(scanResult.quantity) || 1)))));
-    setSection('Donate Items');
-    setNotice({ type: 'info', text: 'Item details filled from your photo. The quantity is an AI estimate, so please check it. Then add the pickup address and date.' });
+    applyScanResultToDonation(scanResult);
+    setNotice({ type: 'info', text: 'Item details filled from your scan. The quantity is an AI estimate, so please check it. Then add the pickup address and date.' });
   }
 
   // Upload a pickup/delivery photo for a confirmed pickup. The NGO sees it on its Matched Donations page.
@@ -436,6 +594,66 @@ export default function DonorDashboard() {
     } catch (err) { setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Could not remove this photo.' }); }
   }
 
+  // Sirf Pending donation (jiska pickup schedule nahi bana) edit/delete ho sakti hai.
+  const canModify = (d: any) => d.status === 'Pending' && !d.schedule;
+
+  function openEdit(d: any) {
+    const known = !!ITEM_TO_CATEGORY[d.itemName];
+    setEditForm({
+      itemName: known ? d.itemName : 'Others',
+      customItem: known ? '' : d.itemName || '',
+      quantity: String(d.quantity ?? 1),
+      unit: getUnit(d),
+      condition: ['New', 'Like new', 'Good', 'Fair'].includes(d.condition) ? d.condition : 'Good',
+      pickupAddress: d.pickupAddress || '',
+      pickupDate: d.pickupDate ? String(d.pickupDate).slice(0, 10) : '',
+    });
+    setEditTarget(d);
+  }
+
+  async function submitEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editTarget) return;
+    const isOther = editForm.itemName === 'Others';
+    const finalName = isOther ? editForm.customItem.trim() : editForm.itemName;
+    if (!finalName) { setNotice({ type: 'error', text: 'Please choose or type the item name.' }); return; }
+    const qtyNum = Number(editForm.quantity);
+    if (!Number.isInteger(qtyNum) || qtyNum < 1 || qtyNum > 10000) { setNotice({ type: 'error', text: 'Quantity must be a whole number between 1 and 10000.' }); return; }
+    if (editForm.pickupAddress.trim().length < 5) { setNotice({ type: 'error', text: 'Pickup address must be at least 5 characters.' }); return; }
+    if (!editForm.pickupDate) { setNotice({ type: 'error', text: 'Choose a pickup date.' }); return; }
+    setBusy(true); setNotice(null);
+    try {
+      const response = await fetch(`${API_BASE}/api/donations/${encodeURIComponent(editTarget.id)}`, {
+        method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          itemName: finalName, category: isOther ? 'Other' : ITEM_TO_CATEGORY[editForm.itemName], quantity: qtyNum, unit: editForm.unit,
+          condition: editForm.condition, pickupAddress: editForm.pickupAddress.trim(), pickupDate: editForm.pickupDate,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Could not update this donation.');
+      saveUnit(`d:${editTarget.id}`, editForm.unit);
+      setEditTarget(null);
+      await fetchDonations(true);
+      setNotice({ type: 'success', text: data.message || 'Donation updated.' });
+    } catch (err) { setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Could not update this donation.' }); }
+    finally { setBusy(false); }
+  }
+
+  async function deleteDonation(d: any) {
+    if (!window.confirm(`Delete your donation of ${d.itemName} (${fmtQty(d.quantity, getUnit(d))})? This cannot be undone.`)) return;
+    setBusy(true); setNotice(null);
+    try {
+      const response = await fetch(`${API_BASE}/api/donations/${encodeURIComponent(d.id)}`, { method: 'DELETE', credentials: 'include' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Could not delete this donation.');
+      removeUnit(`d:${d.id}`);
+      await fetchDonations(true);
+      setNotice({ type: 'success', text: data.message || 'Donation deleted.' });
+    } catch (err) { setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Could not delete this donation.' }); }
+    finally { setBusy(false); }
+  }
+
   async function logout() {
     try { await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' }); }
     finally { window.location.href = '/'; }
@@ -453,15 +671,17 @@ export default function DonorDashboard() {
     try {
       const response = await fetch(`${API_BASE}/api/donations`, {
         method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ itemName: finalName, category: isOther ? 'Other' : ITEM_TO_CATEGORY[itemName], quantity: Number(quantity), condition, pickupAddress: pickupAddress.trim(), pickupDate }),
+        body: JSON.stringify({ itemName: finalName, category: isOther ? 'Other' : ITEM_TO_CATEGORY[itemName], quantity: Number(quantity), unit, condition, pickupAddress: pickupAddress.trim(), pickupDate }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         const details = data.errors ? Object.entries(data.errors).map(([f, m]) => `${f}: ${(m as string[]).join(', ')}`).join(' | ') : '';
         throw new Error(`${data.message || 'Donation could not be saved.'}${details ? ' (' + details + ')' : ''}`);
       }
+      const newDonationId = data.donation?.id ?? data.id ?? data.donationId;
+      if (newDonationId != null) saveUnit(`d:${newDonationId}`, unit);
       await fetchDonations(true);
-      setItemName(''); setCustomItem(''); setQuantity('1'); setCondition('Good'); setPickupAddress(''); setPickupDate('');
+      setItemName(''); setCustomItem(''); setQuantity('1'); setUnit('pcs'); setCondition('Good'); setPickupAddress(''); setPickupDate('');
       setNotice({ type: 'success', text: data.message || 'Donation saved successfully.' });
       setSection('My Donations');
     } catch (e) { setNotice({ type: 'error', text: e instanceof Error ? e.message : 'Donation could not be saved.' }); }
@@ -483,9 +703,9 @@ export default function DonorDashboard() {
   const fmtDate = (v?: string) => { if (!v) return '—'; const d = new Date(String(v).length === 10 ? `${v}T00:00:00` : v); return isNaN(+d) ? '—' : d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }); };
   const fmtTime = (v?: string) => { if (!v) return '—'; const [h, m] = v.split(':').map(Number); if (isNaN(h)) return v; const d = new Date(); d.setHours(h, m || 0); return d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }); };
 
-  return <div className="dd min-h-screen">
+  return <div className="dd h-screen min-h-0 overflow-hidden">
     <style>{CSS}</style>
-    <div className="flex min-h-screen">
+    <div className="flex h-screen min-h-0 overflow-hidden">
       {mobileMenu && <button aria-label="Close menu" onClick={() => setMobileMenu(false)} className="fixed inset-0 z-30 bg-black/50 lg:hidden" />}
       <aside className={`fixed inset-y-0 left-0 z-40 flex w-[256px] flex-col bg-[#0E1726] text-slate-300 transition-transform lg:static lg:translate-x-0 ${mobileMenu ? 'translate-x-0' : '-translate-x-full'}`}>
         <div className="flex h-[72px] items-center justify-between border-b border-white/10 px-5">
@@ -499,12 +719,21 @@ export default function DonorDashboard() {
         </div>
       </aside>
 
-      <main className="min-w-0 flex-1">
+      <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
         <header className="sticky top-0 z-20 flex h-[72px] items-center justify-between border-b border-[#D9DFE7] bg-white/90 px-4 backdrop-blur sm:px-7">
           <div className="flex items-center gap-3"><button onClick={() => setMobileMenu(true)} className="rounded-lg p-2 hover:bg-slate-100 lg:hidden"><Menu size={20} /></button><div><p className="text-[11px] text-[#5B6779]">Donor portal</p><h1 className="dh text-xl font-bold">{section}</h1></div></div>
           <div className="flex items-center gap-3">
             <span className="hidden text-right text-[11px] leading-4 text-[#5B6779] md:block"><b className="dh block text-sm tabular-nums text-[#0E1726]">{now.toLocaleTimeString('en-IN')}</b>{now.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</span>
             <span className="hidden items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 sm:inline-flex"><ShieldCheck size={13} /> Secure session</span>
+            <button
+              type="button"
+              aria-label="Refresh dashboard"
+              title="Refresh dashboard"
+              onClick={() => window.location.reload()}
+              className="rounded-lg border border-[#D9DFE7] p-2.5 hover:bg-slate-50"
+            >
+              <RefreshCw size={17} />
+            </button>
             <div className="relative">
               <button
                 type="button"
@@ -556,7 +785,7 @@ export default function DonorDashboard() {
           </div>
         </header>
 
-        <div className="mx-auto max-w-[1500px] p-4 sm:p-7">
+        <div className="w-full min-w-0 max-w-none p-3 sm:p-5 xl:p-6">
           {notice && <div role="status" className={`mb-5 flex items-start gap-3 rounded-lg border p-3.5 text-sm ${notice.type === 'error' ? 'border-red-200 bg-red-50 text-red-700' : notice.type === 'success' ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-sky-200 bg-sky-50 text-sky-700'}`}><CircleHelp size={17} className="mt-0.5 shrink-0" /><span className="flex-1">{notice.text}</span><button onClick={() => setNotice(null)} aria-label="Dismiss"><X size={16} /></button></div>}
 
           {section === 'Overview' && <>
@@ -565,9 +794,9 @@ export default function DonorDashboard() {
               <div className="relative flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
                 <div className="max-w-xl"><p className="inline-flex items-center gap-2 text-xs text-slate-300"><span className="live relative h-2 w-2 rounded-full bg-[#22C55E]" /> Live donation feed</p>
                   <h2 className="dh mt-3 text-3xl font-bold leading-tight sm:text-4xl">Welcome back, {user?.displayName?.split(' ')[0] || 'Donor'}.</h2>
-                  <p className="mt-2 text-sm leading-6 text-slate-300">{totalUnits > 0 ? `You have pledged ${totalUnits} units so far. ` : ''}Unused essentials can become someone else's opportunity.</p>
+                  <p className="mt-2 text-sm leading-6 text-slate-300">{donations.length > 0 ? `You have pledged ${donations.length} donation(s) so far. ` : ''}Unused essentials can become someone else's opportunity.</p>
                   <div className="mt-6 flex flex-wrap gap-3"><button onClick={() => setSection('Donate Items')} className="btn inline-flex items-center gap-2 px-5 py-3 text-sm"><PackagePlus size={17} /> Start a donation</button><button onClick={() => setSection('NGO Requests')} className="inline-flex items-center gap-2 rounded-lg border border-white/20 px-5 py-3 text-sm font-semibold hover:bg-white/10"><HeartHandshake size={17} /> Browse NGO needs</button>{matchCount > 0 && <button onClick={() => setSection('Matches')} className="inline-flex items-center gap-2 rounded-lg border border-white/20 px-5 py-3 text-sm font-semibold hover:bg-white/10"><GitMerge size={17} /> {matchCount} match{matchCount > 1 ? 'es' : ''}</button>}</div></div>
-                <div className="grid grid-cols-2 gap-3 text-sm sm:w-[320px]">{[['Units donated', totalUnits], ['Open pledges', pending]].map(([l, v]) => <div key={l as string} className="rounded-lg border border-white/10 bg-white/5 p-3"><p className="text-[11px] text-slate-400">{l}</p><p className="dh text-2xl font-bold tabular-nums">{v}</p></div>)}</div>
+                <div className="grid grid-cols-2 gap-3 text-sm sm:w-[320px]">{[['Items pledged', donations.length], ['Open pledges', pending]].map(([l, v]) => <div key={l as string} className="rounded-lg border border-white/10 bg-white/5 p-3"><p className="text-[11px] text-slate-400">{l}</p><p className="dh text-2xl font-bold tabular-nums">{v}</p></div>)}</div>
               </div>
             </section>
 
@@ -610,24 +839,28 @@ export default function DonorDashboard() {
               <section className="panel p-5">
                 <div className="flex items-center justify-between"><div><h3 className="dh text-lg font-bold">Recent donations</h3><p className="text-xs text-[#5B6779]">Latest activity</p></div><button onClick={() => setSection('My Donations')} className="text-xs font-semibold text-[#F26B1D]">View all <ArrowUpRight size={13} className="inline" /></button></div>
                 {donations.length === 0 ? <div className="my-6 rounded-lg border border-dashed border-[#D9DFE7] p-8 text-center"><PackagePlus size={24} className="mx-auto text-[#F26B1D]" /><p className="mt-3 text-sm font-semibold">No donations yet</p><button onClick={() => setSection('Donate Items')} className="mt-2 text-xs font-bold text-[#F26B1D]">Make your first donation</button></div>
-                  : <div className="mt-4 space-y-2.5">{donations.slice(0, 4).map((d, i) => <div key={d.id || i} className="flex items-center gap-3 rounded-lg border border-[#E4E9F0] p-3"><span className="h-9 w-1 rounded-full" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} /><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{d.itemName}</p><p className="text-xs text-[#5B6779]">{d.type} · {d.quantity} unit(s)</p></div><span className="rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${STATUS_COLORS[d.status] || '#94A3B8'}1F`, color: STATUS_COLORS[d.status] || '#5B6779' }}>{d.status}</span></div>)}</div>}
+                  : <div className="mt-4 space-y-2.5">{donations.slice(0, 4).map((d, i) => <div key={d.id || i} className="flex items-center gap-3 rounded-lg border border-[#E4E9F0] p-3"><span className="h-9 w-1 rounded-full" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} /><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{d.itemName}</p><p className="text-xs text-[#5B6779]">{d.type} · {fmtQty(d.quantity, getUnit(d))}</p></div><span className="rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${STATUS_COLORS[d.status] || '#94A3B8'}1F`, color: STATUS_COLORS[d.status] || '#5B6779' }}>{d.status}</span></div>)}</div>}
               </section>
             </div>
           </>}
 
-          {section === 'Donate Items' && <section className="panel mx-auto max-w-3xl p-6 sm:p-8">
+          {section === 'Donate Items' && <section className="panel w-full max-w-none p-4 sm:p-6 lg:p-8">
             <h2 className="dh text-2xl font-bold">Donate items</h2><p className="mt-1 text-sm text-[#5B6779]">Choose what you are donating and when we can pick it up.</p>
             <form onSubmit={submitDonation} className="mt-6 space-y-5">
               <div><label className="mb-1.5 block text-xs font-semibold">Category of donation</label>
-                <select required value={itemName} onChange={e => setItemName(e.target.value)} className="field">
+                <select required value={itemName} onChange={e => { setItemName(e.target.value); setUnit(unitFor(e.target.value)); }} className="field">
                   <option value="">Select an item (50 available)</option>
                   {Object.entries(ITEM_GROUPS).map(([g, items]) => <optgroup key={g} label={g}>{items.map(i => <option key={i} value={i}>{i}</option>)}</optgroup>)}
                   <option value="Others">Others</option>
                 </select></div>
               {itemName === 'Others' && <div><label className="mb-1.5 block text-xs font-semibold">Item name</label><input value={customItem} onChange={e => setCustomItem(e.target.value)} maxLength={80} placeholder="Type the item you want to donate" className="field" /></div>}
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div><label className="mb-1.5 block text-xs font-semibold">Quantity</label><input type="number" min="1" max="10000" value={quantity} onChange={e => setQuantity(e.target.value)} className="field" /></div>
-                <div><label className="mb-1.5 block text-xs font-semibold">Condition</label><select value={condition} onChange={e => setCondition(e.target.value)} className="field"><option>New</option><option>Like new</option><option>Good</option><option>Fair</option></select></div>
+              <div className="grid gap-4 sm:grid-cols-3">
+                <div><label className="mb-1.5 block text-xs font-semibold">Quantity</label>
+                  <input type="number" min="1" max="10000" value={quantity} onChange={e => setQuantity(e.target.value)} className="field" /></div>
+                <div><label className="mb-1.5 block text-xs font-semibold">Unit</label>
+                  <select value={unit} onChange={e => setUnit(e.target.value)} className="field">{UNITS.map(u => <option key={u} value={u}>{u}</option>)}</select></div>
+                <div><label className="mb-1.5 block text-xs font-semibold">Condition</label>
+                  <select value={condition} onChange={e => setCondition(e.target.value)} className="field"><option>New</option><option>Like new</option><option>Good</option><option>Fair</option></select></div>
               </div>
               <div><label className="mb-1.5 block text-xs font-semibold">Pickup address</label><input value={pickupAddress} onChange={e => setPickupAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode (min 5 characters)" className="field" /></div>
               <div><label className="mb-1.5 block text-xs font-semibold">Preferred pickup date</label><input type="date" min={new Date().toISOString().slice(0, 10)} value={pickupDate} onChange={e => setPickupDate(e.target.value)} className="field" /></div>
@@ -636,33 +869,76 @@ export default function DonorDashboard() {
             </form>
           </section>}
 
-          {section === 'AI Item Scanner' && <section className="panel mx-auto max-w-3xl p-6 sm:p-10">
-            <div className="text-center"><span className="mx-auto grid h-14 w-14 place-items-center rounded-xl bg-[#0E1726] text-[#F26B1D]"><ScanLine size={26} /></span>
-              <h2 className="dh mt-4 text-2xl font-bold">AI Item Scanner</h2><p className="mx-auto mt-2 max-w-md text-sm text-[#5B6779]">Upload a photo and the AI identifies the item for your donation.</p></div>
-            {!scanPreview ? <label className="relative mt-7 flex cursor-pointer flex-col items-center overflow-hidden rounded-xl border-2 border-dashed border-[#D9DFE7] p-9 transition hover:border-[#F26B1D]"><div className="scan" /><ScanLine size={26} className="relative text-[#F26B1D]" /><span className="relative mt-2 text-sm font-semibold">Choose an image</span><span className="relative mt-1 text-xs text-[#5B6779]">JPG, PNG or WebP</span>
-              <input type="file" accept="image/*" className="sr-only" onChange={onPickImage} /></label>
-            : <div className="mt-7 grid gap-5 sm:grid-cols-2">
-              <div className="relative overflow-hidden rounded-xl border border-[#D9DFE7] bg-[#F6F8FB]"><img src={scanPreview} alt="Uploaded item" className="h-64 w-full object-cover" />{scanBusy && <div className="scan" />}</div>
-              <div className="flex flex-col justify-center">
-                {scanBusy ? <div className="text-center"><div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-[#F26B1D]/20 border-t-[#F26B1D]" /><p className="mt-3 text-sm font-semibold">Analyzing image…</p></div>
-                : scanResult ? <div>
-                  <p className="text-xs font-semibold text-[#0F9D8A]">Detected item</p>
-                  <h3 className="dh mt-1 text-2xl font-bold">{scanResult.itemName === 'Others' ? (scanResult.customName || 'Other item') : scanResult.itemName}</h3>
-                  <p className="mt-1 text-xs text-[#5B6779]">{ITEM_TO_CATEGORY[scanResult.itemName] || 'Other'} · Condition: {scanResult.condition} · Est. quantity: {scanResult.quantity || 1}</p>
-                  <div className="mt-3"><div className="mb-1 flex justify-between text-[11px]"><span>Confidence</span><b className="tabular-nums">{Math.round((Number(scanResult.confidence) || 0) * 100)}%</b></div><div className="h-2 overflow-hidden rounded-full bg-[#EDF0F4]"><div className="h-full rounded-full bg-[#0F9D8A] transition-all duration-1000" style={{ width: `${Math.round((Number(scanResult.confidence) || 0) * 100)}%` }} /></div></div>
-                  {scanResult.description && <p className="mt-3 text-sm leading-6 text-[#5B6779]">{scanResult.description}</p>}
-                  <button onClick={useScanResult} className="btn mt-4 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm"><PackagePlus size={16} /> Use in donation form</button></div>
-                : <p className="text-center text-sm text-[#5B6779]">No result yet. Try another image.</p>}
-                <label className="mt-3 cursor-pointer rounded-lg border border-[#D9DFE7] px-4 py-2.5 text-center text-xs font-semibold hover:bg-slate-50">Scan another image<input type="file" accept="image/*" className="sr-only" onChange={onPickImage} /></label>
-              </div></div>}
+          {section === 'AI Item Scanner' && <section className="panel w-full max-w-none overflow-hidden">
+            <div className="grid-bg bg-[#0E1726] px-6 py-8 text-center text-white sm:px-10">
+              <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl border border-white/10 bg-white/5 text-[#F26B1D]"><ScanLine size={27} /></span>
+              <h2 className="dh mt-4 text-2xl font-bold">AI Donation Intelligence</h2>
+              <p className="mx-auto mt-2 max-w-xl text-sm text-slate-300">Identify an item with a photo, capture it live, or describe your donation by voice. AI will prepare the donation details for you.</p>
+              <div className="mt-6 flex flex-wrap justify-center gap-2">
+                {(['upload','camera','speech'] as const).map((mode) => <button key={mode} onClick={() => { setScanMode(mode); if (mode !== 'camera') stopCamera(); if (mode !== 'speech') stopSpeechRecognition(); }} className={`rounded-lg border px-4 py-2.5 text-xs font-semibold capitalize transition ${scanMode === mode ? 'border-[#F26B1D] bg-[#F26B1D] text-white' : 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/10'}`}>{mode === 'upload' ? '1 · Image upload' : mode === 'camera' ? '2 · Live capture' : '3 · Speech assistant'}</button>)}
+              </div>
+            </div>
+            <div className="p-5 sm:p-8">
+              {scanMode === 'upload' && <div className="grid gap-5 md:grid-cols-2">
+                <label className="flex min-h-64 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#D9DFE7] bg-[#F8FAFC] p-8 text-center transition hover:border-[#F26B1D] hover:bg-orange-50/30">
+                  <span className="grid h-14 w-14 place-items-center rounded-xl bg-white text-[#F26B1D] shadow-sm"><Camera size={25}/></span><span className="mt-4 text-sm font-bold">Upload item image</span><span className="mt-2 text-xs leading-5 text-[#5B6779]">Choose a clear JPG, PNG or WebP photo. AI analyzes the item and estimates its quantity.</span>
+                  <input type="file" accept="image/jpeg,image/png,image/webp,image/*" className="sr-only" onChange={onPickImage}/>
+                </label>
+                <div className="rounded-2xl border border-[#D9DFE7] bg-[#F8FAFC] p-4">
+                  {scanPreview ? <img src={scanPreview} alt="Donation scan preview" className="h-64 w-full rounded-xl object-contain bg-slate-100"/> : <div className="grid h-64 place-items-center text-center text-[#5B6779]"><div><ScanLine size={34} className="mx-auto opacity-50"/><p className="mt-3 text-xs">Your selected image preview appears here</p></div></div>}
+                </div>
+              </div>}
+              {scanMode === 'camera' && <div className="mx-auto max-w-2xl">
+                <div className="relative overflow-hidden rounded-2xl bg-[#0E1726]">
+                  <video ref={cameraVideoRef} autoPlay muted playsInline className="aspect-video w-full object-cover"/>
+                  {!cameraActive && <div className="absolute inset-0 grid place-items-center text-center text-white"><div><Camera size={35} className="mx-auto text-[#F26B1D]"/><p className="mt-3 text-sm">Camera is not active</p></div></div>}
+                  {cameraActive && <div className="pointer-events-none absolute inset-5 rounded-xl border border-white/50"><span className="absolute -left-px -top-px h-7 w-7 border-l-2 border-t-2 border-[#F26B1D]"/><span className="absolute -right-px -top-px h-7 w-7 border-r-2 border-t-2 border-[#F26B1D]"/><span className="absolute -bottom-px -left-px h-7 w-7 border-b-2 border-l-2 border-[#F26B1D]"/><span className="absolute -bottom-px -right-px h-7 w-7 border-b-2 border-r-2 border-[#F26B1D]"/></div>}
+                </div>
+                <div className="mt-4 flex flex-wrap justify-center gap-3"><button onClick={() => void startCamera()} disabled={cameraActive} className="rounded-lg border border-[#D9DFE7] px-4 py-2.5 text-xs font-bold disabled:opacity-50">Start webcam</button><button onClick={() => void captureCameraFrame()} disabled={!cameraActive || scanBusy} className="btn px-5 py-2.5 text-xs">Capture & analyze</button><button onClick={stopCamera} disabled={!cameraActive} className="rounded-lg border border-rose-200 px-4 py-2.5 text-xs font-bold text-rose-600 disabled:opacity-50">Stop camera</button></div>
+                <p className="mt-3 text-center text-[11px] text-[#5B6779]">Camera permission is requested by your browser. Live capture requires HTTPS or localhost.</p>
+              </div>}
+              {scanMode === 'speech' && <div className="mx-auto max-w-2xl rounded-2xl border border-[#D9DFE7] bg-[#F8FAFC] p-5 sm:p-7">
+                <div className="text-center"><span className={`mx-auto grid h-16 w-16 place-items-center rounded-full ${speechActive ? 'bg-rose-100 text-rose-600' : 'bg-orange-100 text-[#F26B1D]'}`}><Activity size={28}/></span><h3 className="dh mt-4 text-xl font-bold">Voice donation assistant</h3><p className="mt-2 text-xs leading-5 text-[#5B6779]">Speak naturally, for example: “I want to donate five good condition shirts, pickup at 12 Main Street tomorrow.” Mention item, quantity, condition, pickup address and date when possible.</p></div>
+                <div className="mt-5 flex justify-center gap-3"><button onClick={startSpeechRecognition} disabled={speechActive} className="btn px-5 py-2.5 text-xs disabled:opacity-50">Start speaking</button><button onClick={stopSpeechRecognition} disabled={!speechActive} className="rounded-lg border border-[#D9DFE7] px-5 py-2.5 text-xs font-bold disabled:opacity-50">Stop listening</button></div>
+                <textarea value={speechTranscript} onChange={e => setSpeechTranscript(e.target.value)} rows={4} placeholder="Your speech transcript will appear here. You can also edit it…" className="field mt-5 resize-y"/>
+                <button onClick={() => void processSpeechDonation()} disabled={speechBusy || !speechTranscript.trim()} className="btn mt-3 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm disabled:opacity-50">{speechBusy ? 'Understanding donation…' : 'Understand & fill donation details'}</button>
+                <p className="mt-3 text-[11px] text-[#5B6779]">Speech recognition runs in your browser; the transcript is sent to the secured backend for extracting donation fields.</p>
+              </div>}
+              {scanBusy && <div className="mt-5 flex items-center justify-center gap-3 rounded-xl bg-orange-50 p-4 text-sm font-semibold text-[#A9470B]"><span className="h-5 w-5 animate-spin rounded-full border-2 border-orange-200 border-t-[#F26B1D]"/>AI is analyzing your item…</div>}
+              {scanResult && <div className="mt-6 rounded-2xl border border-[#D9DFE7] bg-white p-5 sm:p-6">
+                <div className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-[11px] font-bold uppercase tracking-wider text-[#0F9D8A]">AI extraction result</p><h3 className="dh mt-1 text-2xl font-bold">{scanResult.itemName === 'Others' ? (scanResult.customName || 'Other item') : scanResult.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{ITEM_TO_CATEGORY[scanResult.itemName] || 'Other'} · {scanResult.condition || 'Good'} · {fmtQty(scanResult.quantity || 1, scanResult.unit || unitFor(scanResult.itemName))}</p></div><span className="rounded-full bg-teal-50 px-3 py-1.5 text-xs font-bold text-teal-700">{Math.round((Number(scanResult.confidence) || 0) * 100)}% confidence</span></div>
+                {scanResult.description && <p className="mt-3 text-sm leading-6 text-[#5B6779]">{scanResult.description}</p>}
+                <button onClick={useScanResult} className="btn mt-5 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm"><PackagePlus size={16}/> Use details in donation form</button>
+              </div>}
+              <div className="mt-6 border-t border-[#EDF0F4] pt-4 text-center text-[11px] leading-5 text-[#5B6779]">AI output is an estimate. Confirm item, quantity, condition and pickup details before submitting. Items should be clean, safe and not expired.</div>
+            </div>
           </section>}
 
           {section === 'My Donations' && <section className="panel p-5 sm:p-7">
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center"><div><h2 className="dh text-xl font-bold">My donations</h2><p className="text-xs text-[#5B6779]">{donations.length} total · refreshes every 30 seconds</p></div>
               <div className="relative"><Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search donations" className="field !pl-9 sm:w-64" /></div></div>
             {visibleDonations.length === 0 ? <div className="py-14 text-center"><History size={30} className="mx-auto text-slate-400" /><p className="mt-3 text-sm font-semibold">No donations to display</p><button onClick={() => setSection('Donate Items')} className="btn mt-4 px-4 py-2.5 text-xs">Donate items</button></div>
-              : <div className="mt-5 overflow-x-auto"><table className="w-full min-w-[560px] text-left text-sm"><thead><tr className="border-b border-[#D9DFE7] text-[11px] text-[#5B6779]"><th className="pb-3 font-semibold">Item</th><th className="pb-3 font-semibold">Category</th><th className="pb-3 font-semibold">Quantity</th><th className="pb-3 font-semibold">Status</th></tr></thead>
-                <tbody>{visibleDonations.map((d, i) => <tr key={d.id || i} className="border-b border-[#EDF0F4]"><td className="py-3.5 font-semibold">{d.itemName}</td><td className="py-3.5"><span className="mr-2 inline-block h-2 w-2 rounded-sm" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} />{d.type}</td><td className="py-3.5 tabular-nums">{d.quantity}</td><td className="py-3.5"><span className="rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${STATUS_COLORS[d.status] || '#94A3B8'}1F`, color: STATUS_COLORS[d.status] || '#5B6779' }}>{d.status}</span></td></tr>)}</tbody></table></div>}
+              : <div className="mt-5 overflow-x-auto"><table className="w-full min-w-[720px] text-left text-sm"><thead><tr className="border-b border-[#D9DFE7] text-[11px] text-[#5B6779]"><th className="pb-3 font-semibold">Item</th><th className="pb-3 font-semibold">Category</th><th className="pb-3 font-semibold">Quantity</th><th className="pb-3 font-semibold">Status</th><th className="pb-3 font-semibold">Actions</th></tr></thead>
+                <tbody>{visibleDonations.map((d, i) => <tr key={d.id || i} className="border-b border-[#EDF0F4]"><td className="py-3.5 font-semibold">{d.itemName}</td><td className="py-3.5"><span className="mr-2 inline-block h-2 w-2 rounded-sm" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} />{d.type}</td><td className="py-3.5 tabular-nums">{fmtQty(d.quantity, getUnit(d))}</td><td className="py-3.5"><span className="rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${STATUS_COLORS[d.status] || '#94A3B8'}1F`, color: STATUS_COLORS[d.status] || '#5B6779' }}>{d.status}</span></td><td className="py-3.5">{canModify(d) ? <div className="flex gap-2"><button disabled={busy} onClick={() => openEdit(d)} className="rounded-md border border-[#D9DFE7] px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50">Edit</button><button disabled={busy} onClick={() => void deleteDonation(d)} className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />Delete</button></div> : <span className="text-[11px] text-[#5B6779]" title="Edit/delete sirf Pending donation par hota hai, jiska pickup schedule na bana ho">Locked</span>}</td></tr>)}</tbody></table></div>}
+            {editTarget && <div className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitEdit} className="my-auto w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
+              <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Edit donation</p><h3 className="dh mt-1 text-xl font-bold">{editTarget.itemName}</h3></div><button type="button" onClick={() => setEditTarget(null)} className="rounded-lg p-2 hover:bg-slate-100" aria-label="Close"><X size={18} /></button></div>
+              <div className="mt-5 space-y-4">
+                <label className="block text-xs font-semibold">Item
+                  <select value={editForm.itemName} onChange={e => setEditForm(f => ({ ...f, itemName: e.target.value, unit: unitFor(e.target.value) }))} className="field mt-1.5">
+                    {Object.entries(ITEM_GROUPS).map(([g, items]) => <optgroup key={g} label={g}>{items.map(i => <option key={i} value={i}>{i}</option>)}</optgroup>)}
+                    <option value="Others">Others</option>
+                  </select></label>
+                {editForm.itemName === 'Others' && <label className="block text-xs font-semibold">Item name<input value={editForm.customItem} onChange={e => setEditForm(f => ({ ...f, customItem: e.target.value }))} maxLength={80} className="field mt-1.5" /></label>}
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <label className="block text-xs font-semibold">Quantity<input type="number" min="1" max="10000" value={editForm.quantity} onChange={e => setEditForm(f => ({ ...f, quantity: e.target.value }))} className="field mt-1.5" required /></label>
+                  <label className="block text-xs font-semibold">Unit<select value={editForm.unit} onChange={e => setEditForm(f => ({ ...f, unit: e.target.value }))} className="field mt-1.5">{UNITS.map(u => <option key={u} value={u}>{u}</option>)}</select></label>
+                  <label className="block text-xs font-semibold">Condition<select value={editForm.condition} onChange={e => setEditForm(f => ({ ...f, condition: e.target.value }))} className="field mt-1.5"><option>New</option><option>Like new</option><option>Good</option><option>Fair</option></select></label>
+                </div>
+                <label className="block text-xs font-semibold">Pickup address<input value={editForm.pickupAddress} onChange={e => setEditForm(f => ({ ...f, pickupAddress: e.target.value }))} minLength={5} maxLength={300} className="field mt-1.5" required /></label>
+                <label className="block text-xs font-semibold">Preferred pickup date<input type="date" min={new Date().toISOString().slice(0, 10)} value={editForm.pickupDate} onChange={e => setEditForm(f => ({ ...f, pickupDate: e.target.value }))} className="field mt-1.5" required /></label>
+              </div>
+              <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setEditTarget(null)} className="rounded-lg border border-[#D9DFE7] px-4 py-3 text-sm font-semibold">Cancel</button><button disabled={busy} className="btn px-5 py-3 text-sm">{busy ? 'Saving…' : 'Save changes'}</button></div>
+              <p className="mt-3 text-[11px] text-[#5B6779]">Sirf Pending donation edit ho sakti hai. Pickup schedule banne ke baad ye lock ho jati hai.</p></form></div>}
           </section>}
 
           {section === 'NGO Requests' && <section className="panel p-5 sm:p-7">
@@ -674,18 +950,18 @@ export default function DonorDashboard() {
             {ngoLoading ? <div className="py-16 text-center"><div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-[#F26B1D]/20 border-t-[#F26B1D]" /><p className="mt-3 text-xs text-[#5B6779]">Loading NGO requirements…</p></div>
               : filteredNgoRequests.length === 0 ? <div className="mt-6 rounded-xl border border-dashed border-[#D9DFE7] p-10 text-center"><HeartHandshake size={30} className="mx-auto text-slate-400" /><p className="mt-3 text-sm font-semibold">No active NGO requests found</p><button onClick={() => void loadNgoRequests()} className="btn mt-4 px-4 py-2.5 text-xs">Refresh requests</button></div>
                 : <div className="mt-6 grid gap-4 xl:grid-cols-2">{filteredNgoRequests.map((r: any) => <article key={r.id} className="rounded-xl border border-[#D9DFE7] bg-white p-5 transition hover:shadow-md" style={{ borderLeft: `4px solid ${CAT_COLORS[r.category] || '#94A3B8'}` }}>
-                  <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="text-xs font-semibold text-[#0F9D8A]">{r.ngoName || 'Verified NGO'}</p><h3 className="dh mt-1 text-xl font-bold">{r.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{r.category} · {r.location}</p></div><span className="shrink-0 rounded-md bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">Verified</span></div>
+                  <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="text-xs font-semibold text-[#0F9D8A]">{r.ngoName || 'Verified NGO'}</p><h3 className="dh mt-1 text-xl font-bold">{r.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{r.category} · {r.location}</p><div className="mt-2 flex items-center gap-2 text-xs"><Phone size={13} className="shrink-0 text-[#F26B1D]" /><span className="text-[#5B6779]">Phone:</span>{r.ngoPhone ? <a href={`tel:${String(r.ngoPhone).replace(/\s/g, '')}`} className="font-semibold text-[#2F5BEA] hover:underline">{r.ngoPhone}</a> : <span className="font-semibold text-[#5B6779]">Not provided</span>}</div></div><span className="shrink-0 rounded-md bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">Verified</span></div>
                   <p className="mt-3 line-clamp-3 text-sm leading-6 text-[#5B6779]">{r.notes || 'This organization has requested support for this item.'}</p>
                   <div className="mt-4 grid grid-cols-2 gap-3 rounded-lg bg-[#F6F8FB] p-3 text-xs">
-                    <div><p className="text-[#5B6779]">Remaining need</p><p className="dh mt-1 text-xl font-bold">{r.remainingQuantity} <span className="text-xs font-medium text-[#5B6779]">units</span></p></div>
+                    <div><p className="text-[#5B6779]">Remaining need</p><p className="dh mt-1 text-xl font-bold">{r.remainingQuantity} <span className="text-xs font-medium text-[#5B6779]">{getUnit(r)}</span></p></div>
                     <div><p className="text-[#5B6779]">Urgency</p><p className={`mt-1 text-sm font-bold ${r.urgency === 'Critical' ? 'text-rose-600' : r.urgency === 'High' ? 'text-orange-600' : 'text-amber-700'}`}>{r.urgency || 'Medium'}</p></div>
                     <div><p className="text-[#5B6779]">Needed by</p><p className="mt-1 font-semibold">{r.neededBy ? new Date(`${r.neededBy}T00:00:00`).toLocaleDateString('en-IN') : 'Flexible'}</p></div>
                     <div><p className="text-[#5B6779]">Posted</p><p className="mt-1 font-semibold">{r.createdAt ? new Date(r.createdAt).toLocaleDateString('en-IN') : 'Recently'}</p></div></div>
                   <button onClick={() => { setSelectedRequest(r); setRequestDonateQuantity('1'); setRequestPickupAddress(''); setRequestPickupDate(''); }} className="btn mt-4 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm">Donate to this need <ArrowUpRight size={16} /></button></article>)}</div>}
             {selectedRequest && <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitNgoNeedDonation} className="w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
-              <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Donation pledge</p><h3 className="dh mt-1 text-xl font-bold">{selectedRequest.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">For {selectedRequest.ngoName || 'verified NGO'} · {selectedRequest.remainingQuantity} remaining</p></div><button type="button" onClick={() => setSelectedRequest(null)} className="rounded-lg p-2 hover:bg-slate-100"><X size={18} /></button></div>
+              <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Donation pledge</p><h3 className="dh mt-1 text-xl font-bold">{selectedRequest.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">For {selectedRequest.ngoName || 'verified NGO'} · {fmtQty(selectedRequest.remainingQuantity, getUnit(selectedRequest))} remaining</p></div><button type="button" onClick={() => setSelectedRequest(null)} className="rounded-lg p-2 hover:bg-slate-100"><X size={18} /></button></div>
               <div className="mt-5 space-y-4">
-                <label className="block text-xs font-semibold">Quantity to donate<input type="number" min="1" max={selectedRequest.remainingQuantity} value={requestDonateQuantity} onChange={e => setRequestDonateQuantity(e.target.value)} className="field mt-1.5" required /></label>
+                <label className="block text-xs font-semibold">Quantity to donate ({getUnit(selectedRequest)})<input type="number" min="1" max={selectedRequest.remainingQuantity} value={requestDonateQuantity} onChange={e => setRequestDonateQuantity(e.target.value)} className="field mt-1.5" required /></label>
                 <label className="block text-xs font-semibold">Your pickup address<input value={requestPickupAddress} onChange={e => setRequestPickupAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode" className="field mt-1.5" required /></label>
                 <label className="block text-xs font-semibold">Preferred pickup date<input type="date" min={new Date().toISOString().slice(0, 10)} value={requestPickupDate} onChange={e => setRequestPickupDate(e.target.value)} className="field mt-1.5" required /></label></div>
               <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setSelectedRequest(null)} className="rounded-lg border border-[#D9DFE7] px-4 py-3 text-sm font-semibold">Cancel</button><button disabled={busy} className="btn px-5 py-3 text-sm">{busy ? 'Submitting…' : 'Confirm donation'}</button></div>
@@ -711,7 +987,7 @@ export default function DonorDashboard() {
               : <div className="grid gap-4 xl:grid-cols-2">{visibleMatches.map(m => { const r = m.request, d = m.donation, s = m.schedule; const color = CAT_COLORS[r.category] || CAT_COLORS[d.type] || '#94A3B8'; const phone = getNgoPhone(r); return <article key={m.key} className="panel overflow-hidden" style={{ borderLeft: `4px solid ${color}` }}>
                 <div className="p-5">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0"><p className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F9D8A]"><GitMerge size={13} /> Matched item</p><h3 className="dh mt-1 text-xl font-bold">{d.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{r.category || d.type} · your donation: {d.quantity} unit(s) · NGO needs: {r.remainingQuantity}</p></div>
+                    <div className="min-w-0"><p className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F9D8A]"><GitMerge size={13} /> Matched item</p><h3 className="dh mt-1 text-xl font-bold">{d.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{r.category || d.type} · your donation: {fmtQty(d.quantity, getUnit(d))} · NGO needs: {fmtQty(r.remainingQuantity, getUnit(r))}</p></div>
                     <span className="shrink-0 rounded-md px-2.5 py-1 text-[11px] font-semibold" style={s?.status === 'Confirmed' ? { background: '#0F9D8A1F', color: '#0F9D8A' } : s?.status === 'Rejected' ? { background: '#E11D481F', color: '#BE123C' } : { background: '#F59E0B1F', color: '#B45309' }}>{!s ? 'Needs schedule' : s.status === 'Confirmed' ? 'Confirmed by NGO' : s.status === 'Rejected' ? 'Rejected by NGO' : 'Waiting for NGO'}</span>
                   </div>
 
@@ -727,7 +1003,7 @@ export default function DonorDashboard() {
                   </div>
 
                   <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
-                    <div className="rounded-lg bg-[#F6F8FB] p-3"><p className="text-[#5B6779]">Matched quantity</p><p className="dh mt-1 text-xl font-bold tabular-nums">{m.matchedQty}</p></div>
+                    <div className="rounded-lg bg-[#F6F8FB] p-3"><p className="text-[#5B6779]">Matched quantity</p><p className="dh mt-1 text-xl font-bold tabular-nums">{fmtQty(m.matchedQty, getUnit(d))}</p></div>
                     <div className="rounded-lg bg-[#F6F8FB] p-3"><p className="text-[#5B6779]">Urgency · needed by</p><p className={`mt-1 text-sm font-bold ${r.urgency === 'Critical' ? 'text-rose-600' : r.urgency === 'High' ? 'text-orange-600' : 'text-amber-700'}`}>{r.urgency || 'Medium'} <span className="font-medium text-[#5B6779]">· {r.neededBy ? new Date(`${r.neededBy}T00:00:00`).toLocaleDateString('en-IN') : 'Flexible'}</span></p></div>
                   </div>
 
@@ -746,7 +1022,7 @@ export default function DonorDashboard() {
                 </div></article>; })}</div>}
 
             {scheduleTarget && <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitSchedule} className="w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
-              <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Schedule delivery</p><h3 className="dh mt-1 text-xl font-bold">{scheduleTarget.donation.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">Pickup for {scheduleTarget.request.ngoName || 'verified NGO'} · {scheduleTarget.matchedQty} unit(s)</p></div><button type="button" onClick={() => setScheduleTarget(null)} className="rounded-lg p-2 hover:bg-slate-100"><X size={18} /></button></div>
+              <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Schedule delivery</p><h3 className="dh mt-1 text-xl font-bold">{scheduleTarget.donation.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">Pickup for {scheduleTarget.request.ngoName || 'verified NGO'} · {fmtQty(scheduleTarget.matchedQty, getUnit(scheduleTarget.donation))}</p></div><button type="button" onClick={() => setScheduleTarget(null)} className="rounded-lg p-2 hover:bg-slate-100"><X size={18} /></button></div>
               <div className="mt-5 space-y-4">
                 <label className="block text-xs font-semibold">Pickup location<input value={schedAddress} onChange={e => setSchedAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode" className="field mt-1.5" required /></label>
                 <div className="grid gap-4 sm:grid-cols-2">
