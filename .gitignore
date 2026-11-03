@@ -24,3 +24,5 @@ Frontend/node_modules/
 # Build output
 Frontend/.next/
 Frontend/out/
+
+dist/
