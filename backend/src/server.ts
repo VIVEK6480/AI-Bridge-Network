@@ -1047,15 +1047,34 @@ app.put('/api/ngo/requests/:id', authenticate, requireRole('ngo'), async (req: A
 });
 
 app.delete('/api/ngo/requests/:id', authenticate, requireRole('ngo'), async (req: AuthedRequest, res, next) => {
+  const client = await pool.connect();
   try {
-    const result = await pool.query(
-      `UPDATE ngo_requests SET status = 'Cancelled', updated_at = NOW()
-       WHERE id = $1 AND ngo_id = $2 AND status = 'Pending' RETURNING id`,
+    if (!uuidSchema.safeParse(req.params.id).success) return res.status(404).json({ message: 'Request not found.' });
+    await client.query('BEGIN');
+    const found = await client.query(
+      `SELECT r.id, r.status,
+              EXISTS (SELECT 1 FROM ngo_request_donations nrd WHERE nrd.request_id = r.id) AS has_donations,
+              EXISTS (SELECT 1 FROM pickup_schedules s WHERE s.request_id = r.id) AS has_schedule
+       FROM ngo_requests r WHERE r.id = $1 AND r.ngo_id = $2 FOR UPDATE`,
       [req.params.id, req.auth!.id]
     );
-    if (!result.rowCount) return res.status(404).json({ message: 'Pending request not found, or it cannot be cancelled.' });
-    return res.json({ message: 'Request cancelled.' });
-  } catch (error) { next(error); }
+    const current = found.rows[0];
+    if (!current) { await client.query('ROLLBACK'); return res.status(404).json({ message: 'Request not found.' }); }
+    if (current.status !== 'Pending') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ message: 'Only pending requests can be cancelled and deleted.' });
+    }
+    if (current.has_donations || current.has_schedule || (await getReceived(client, current.id)) > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ message: 'This request has donation or pickup activity and cannot be deleted. Please edit it instead.' });
+    }
+    await client.query('DELETE FROM ngo_requests WHERE id = $1 AND ngo_id = $2', [current.id, req.auth!.id]);
+    await client.query('COMMIT');
+    return res.json({ message: 'Request cancelled and permanently deleted.' });
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch { /* transaction may not have started */ }
+    next(error);
+  } finally { client.release(); }
 });
 
 // Donations that matter to this NGO:

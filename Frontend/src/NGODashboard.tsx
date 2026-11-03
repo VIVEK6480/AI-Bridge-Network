@@ -10,7 +10,7 @@ type RequestStatus = 'Pending' | 'Approved' | 'Rejected' | 'Fulfilled' | 'Cancel
 type NgoRequest = {
   id: string; itemName: string; category: string; quantity: number; unit?: string; receivedQuantity?: number; remainingQuantity?: number;
   urgency: 'Low' | 'Medium' | 'High' | 'Critical'; neededBy: string | null; location: string;
-  notes: string | null; status: RequestStatus; createdAt: string;
+  notes: string | null; phone?: string; status: RequestStatus; createdAt: string;
 };
 type ScheduleStatus = 'Pending' | 'Confirmed' | 'Rejected';
 type MatchedDonation = {
@@ -187,6 +187,7 @@ export default function NGODashboard() {
   const [responding, setResponding] = useState<Responding | null>(null);
   const [responseNote, setResponseNote] = useState('');
   const [form, setForm] = useState(EMPTY_FORM);
+  const [editingRequest, setEditingRequest] = useState<NgoRequest | null>(null);
 
   useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
 
@@ -293,18 +294,26 @@ export default function NGODashboard() {
     if (!/^\d{10}$/.test(form.phone.trim())) { setNotice({ kind: 'error', text: 'Enter a valid 10-digit phone number.' }); return; }
     setBusy(true);
     try {
-      const result = await api<{ message?: string; request?: NgoRequest }>('/api/ngo/requests', {
-        method: 'POST', body: JSON.stringify({ itemName: form.itemName.trim(), category: form.category, quantity: qty, unit: form.unit, urgency: form.urgency, neededBy: form.neededBy || null, location: form.location.trim(), phone: form.phone.trim(), notes: form.notes.trim() || null }),
+      const payload = { itemName: form.itemName.trim(), category: form.category, quantity: qty, unit: form.unit, urgency: form.urgency, neededBy: form.neededBy || null, location: form.location.trim(), phone: form.phone.trim(), notes: form.notes.trim() || null };
+      const result = await api<{ message?: string; request?: NgoRequest }>(editingRequest ? `/api/ngo/requests/${encodeURIComponent(editingRequest.id)}` : '/api/ngo/requests', {
+        method: editingRequest ? 'PUT' : 'POST', body: JSON.stringify(payload),
       });
       if (result.request) {
         saveUnit(String(result.request.id), form.unit);
-        setRequests(c => [{ receivedQuantity: 0, remainingQuantity: qty, ...result.request!, unit: (result.request as any).unit || form.unit }, ...c]);
+        setRequests(c => editingRequest ? c.map(r => r.id === editingRequest.id ? withUnit({ ...r, ...result.request!, unit: (result.request as any).unit || form.unit }) : r) : [{ receivedQuantity: 0, remainingQuantity: qty, ...result.request!, unit: (result.request as any).unit || form.unit }, ...c]);
       } else await loadData('silent');
-      setForm(EMPTY_FORM);
-      setNotice({ kind: 'success', text: result.message || 'Request submitted successfully.' });
+      const wasEditing = !!editingRequest;
+      setForm(EMPTY_FORM); setEditingRequest(null);
+      setNotice({ kind: 'success', text: result.message || (wasEditing ? 'Request updated successfully.' : 'Request submitted successfully.') });
       setSection('My Requests');
     } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Request could not be submitted.' }); }
     finally { setBusy(false); }
+  }
+
+  function editRequest(item: NgoRequest) {
+    setEditingRequest(item);
+    setForm({ itemName: item.itemName, category: item.category, quantity: String(item.quantity), unit: item.unit || 'pcs', urgency: item.urgency, neededBy: item.neededBy || '', location: item.location, phone: item.phone || '', notes: item.notes || '' });
+    setNotice(null); setSection('Create Request');
   }
 
   async function cancelRequest(item: NgoRequest) {
@@ -312,7 +321,7 @@ export default function NGODashboard() {
     setBusy(true); setNotice(null);
     try {
       const result = await api<{ message?: string }>(`/api/ngo/requests/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
-      setRequests(c => c.map(r => r.id === item.id ? { ...r, status: 'Cancelled' } : r));
+      setRequests(c => c.filter(r => r.id !== item.id));
       setNotice({ kind: 'success', text: result.message || 'Request cancelled.' });
     } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Request could not be cancelled.' }); }
     finally { setBusy(false); }
@@ -467,7 +476,7 @@ export default function NGODashboard() {
           </>}
 
           {section === 'Create Request' && <section className="panel w-full max-w-none p-5 sm:p-6 lg:p-8">
-            <h2 className="dh text-2xl font-bold">Create donation request</h2><p className="mt-1 text-sm text-[#5B6779]">Describe the items your organization currently needs.</p>
+            <h2 className="dh text-2xl font-bold">{editingRequest ? 'Edit donation request' : 'Create donation request'}</h2><p className="mt-1 text-sm text-[#5B6779]">{editingRequest ? 'Update the details of your existing request.' : 'Describe the items your organization currently needs.'}</p>
             <form onSubmit={submitRequest} className="mt-6 space-y-5">
               <Field label="Item needed"><input required list="item-suggest" maxLength={180} value={form.itemName} onChange={e => { const v = e.target.value; change('itemName', v); const cat = ITEM_SUGGEST[v]; if (cat) { change('category', cat); change('unit', unitFor(v)); } }} placeholder="Choose from the list or type your own" className="field" /><datalist id="item-suggest">{Object.keys(ITEM_SUGGEST).map(i => <option key={i} value={i} />)}</datalist></Field>
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -480,7 +489,7 @@ export default function NGODashboard() {
               <Field label="Delivery / pickup location"><div className="relative"><MapPin size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" /><input required minLength={3} maxLength={300} value={form.location} onChange={e => change('location', e.target.value)} placeholder="Organization address or collection point" className="field !pl-10" /></div></Field>
               <Field label="Phone number"><input required type="tel" inputMode="numeric" pattern="[0-9]{10}" minLength={10} maxLength={10} value={form.phone} onChange={e => change('phone', e.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="Enter 10-digit phone number" className="field" /></Field>
               <Field label="Notes (optional)"><textarea rows={4} maxLength={2000} value={form.notes} onChange={e => change('notes', e.target.value)} placeholder="Sizes, quality requirements, intended use…" className="field resize-y" /></Field>
-              <div className="flex flex-col-reverse justify-end gap-3 border-t border-[#E4E9F0] pt-5 sm:flex-row"><button type="button" className="ghost px-4 py-2.5" onClick={() => { setForm(EMPTY_FORM); setSection('Dashboard'); }}>Cancel</button><button disabled={busy} className="btn inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm">{busy ? <RefreshCw size={16} className="animate-spin" /> : <Plus size={16} />}{busy ? 'Submitting…' : 'Submit request'}</button></div>
+              <div className="flex flex-col-reverse justify-end gap-3 border-t border-[#E4E9F0] pt-5 sm:flex-row"><button type="button" className="ghost px-4 py-2.5" onClick={() => { setForm(EMPTY_FORM); setEditingRequest(null); setSection(editingRequest ? 'My Requests' : 'Dashboard'); }}>Cancel</button><button disabled={busy} className="btn inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm">{busy ? <RefreshCw size={16} className="animate-spin" /> : editingRequest ? <Check size={16} /> : <Plus size={16} />}{busy ? (editingRequest ? 'Saving…' : 'Submitting…') : (editingRequest ? 'Save changes' : 'Submit request')}</button></div>
             </form>
           </section>}
 
@@ -490,7 +499,7 @@ export default function NGODashboard() {
                 <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="field sm:w-40"><option>All</option>{(['Pending', 'Approved', 'Rejected', 'Fulfilled', 'Cancelled'] as RequestStatus[]).map(s => <option key={s}>{s}</option>)}</select></div></div>
             {visibleRequests.length === 0 ? <div className="mt-6"><Empty icon={ClipboardList} title={requests.length ? 'No requests match these filters' : 'No requests submitted'} detail={requests.length ? 'Try another search or status filter.' : 'Your submitted requests will appear here.'} action={!requests.length ? 'Create request' : undefined} onAction={() => setSection('Create Request')} /></div>
               : <div className="mt-5 overflow-x-auto"><table className="w-full min-w-[980px] text-left text-sm"><thead><tr className="border-b border-[#D9DFE7] text-[11px] text-[#5B6779]"><th className="pb-3 font-semibold">Item</th><th className="pb-3 font-semibold">Category</th><th className="pb-3 font-semibold">Requested</th><th className="pb-3 font-semibold">Fulfilled / remaining</th><th className="pb-3 font-semibold">Urgency</th><th className="pb-3 font-semibold">Needed by</th><th className="pb-3 font-semibold">Status</th><th className="pb-3 font-semibold">Action</th></tr></thead>
-                <tbody>{visibleRequests.map(r => <tr key={r.id} className="border-b border-[#EDF0F4]"><td className="py-3.5 pr-3"><p className="font-semibold">{r.itemName}</p><p className="mt-0.5 flex items-center gap-1 text-xs text-[#5B6779]"><MapPin size={11} />{r.location}</p></td><td className="py-3.5"><span className="mr-2 inline-block h-2 w-2 rounded-sm" style={{ background: CAT_COLORS[r.category] || '#94A3B8' }} />{r.category}</td><td className="whitespace-nowrap py-3.5 pr-4 font-semibold tabular-nums">{fmtQty(r.quantity, r.unit)}</td><td className="py-3.5 pr-4"><Progress got={received(r)} total={r.quantity} unit={r.unit} /></td><td className="py-3.5"><Urgency value={r.urgency} /></td><td className="whitespace-nowrap py-3.5 text-[#5B6779]">{dateLabel(r.neededBy)}</td><td className="py-3.5"><Status value={r.status} /></td><td className="py-3.5">{r.status === 'Pending' && received(r) === 0 ? <button disabled={busy} onClick={() => void cancelRequest(r)} className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />Cancel</button> : <span className="text-xs text-[#5B6779]">—</span>}</td></tr>)}</tbody></table></div>}
+                <tbody>{visibleRequests.map(r => <tr key={r.id} className="border-b border-[#EDF0F4]"><td className="py-3.5 pr-3"><p className="font-semibold">{r.itemName}</p><p className="mt-0.5 flex items-center gap-1 text-xs text-[#5B6779]"><MapPin size={11} />{r.location}</p></td><td className="py-3.5"><span className="mr-2 inline-block h-2 w-2 rounded-sm" style={{ background: CAT_COLORS[r.category] || '#94A3B8' }} />{r.category}</td><td className="whitespace-nowrap py-3.5 pr-4 font-semibold tabular-nums">{fmtQty(r.quantity, r.unit)}</td><td className="py-3.5 pr-4"><Progress got={received(r)} total={r.quantity} unit={r.unit} /></td><td className="py-3.5"><Urgency value={r.urgency} /></td><td className="whitespace-nowrap py-3.5 text-[#5B6779]">{dateLabel(r.neededBy)}</td><td className="py-3.5"><Status value={r.status} /></td><td className="py-3.5"><div className="flex items-center gap-1.5">{['Pending', 'Approved', 'Fulfilled'].includes(r.status) && <button disabled={busy} onClick={() => editRequest(r)} className="inline-flex items-center gap-1 rounded-md border border-[#D9DFE7] px-2.5 py-1.5 text-xs font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"><Check size={13} />Edit</button>}{r.status === 'Pending' && received(r) === 0 ? <button disabled={busy} onClick={() => void cancelRequest(r)} className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />Cancel</button> : null}</div></td></tr>)}</tbody></table></div>}
           </section>}
 
           {section === 'Matched Donations' && <section className="panel p-5 sm:p-7">
