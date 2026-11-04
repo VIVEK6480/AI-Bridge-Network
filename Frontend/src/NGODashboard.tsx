@@ -13,6 +13,7 @@ type NgoRequest = {
   notes: string | null; phone?: string; status: RequestStatus; createdAt: string;
 };
 type ScheduleStatus = 'Pending' | 'Confirmed' | 'Rejected';
+type ProofKind = 'Pickup' | 'Delivered';
 type MatchedDonation = {
   id: string; itemName: string; category: string; quantity: number; unit?: string; quantityUnit?: string; condition: string;
   pickupAddress: string; pickupDate: string; status: string; createdAt: string;
@@ -24,13 +25,14 @@ type MatchedDonation = {
   schedulePickupAddress?: string | null; schedulePickupDate?: string | null; schedulePickupTime?: string | null;
   scheduleNote?: string | null; scheduleStatus?: ScheduleStatus | null;
   scheduleResponseNote?: string | null; scheduleRespondedAt?: string | null;
-  scheduleReceivedAt?: string | null; scheduleProofs?: { id: string; kind: 'Pickup' | 'Delivered'; createdAt: string }[] | null;
+  scheduleReceivedAt?: string | null; scheduleProofs?: { id: string; kind: ProofKind; createdAt: string }[] | null;
 };
 type Section = 'Dashboard' | 'Create Request' | 'My Requests' | 'Matched Donations' | 'Settings';
 type Notice = { kind: 'success' | 'error' | 'info'; text: string };
 type Responding = { match: MatchedDonation; action: 'confirm' | 'reject' };
 
 const API_BASE = (((import.meta as any).env?.VITE_API_BASE_URL as string | undefined) || 'http://localhost:4000').replace(/\/$/, '');
+const MAX_PROOFS = 6;
 const NAV: { label: Section; icon: React.ElementType; description: string }[] = [
   { label: 'Dashboard', icon: LayoutDashboard, description: 'Your organization at a glance' },
   { label: 'Create Request', icon: ClipboardList, description: 'Tell donors what your organization needs' },
@@ -109,6 +111,15 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!response.ok) throw new Error(payload.message || `Request failed (${response.status}).`);
   return payload as T;
 }
+// Shrink a photo in the browser before upload so it stays well under the 3 MB server limit.
+async function resizeToDataUrl(file: File, max = 1280): Promise<string> {
+  const bmp = await createImageBitmap(file);
+  const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.85);
+}
 const dateLabel = (value?: string | null) => {
   if (!value) return 'Not specified';
   const date = new Date(value.length === 10 ? `${value}T00:00:00` : value);
@@ -186,6 +197,10 @@ export default function NGODashboard() {
   const [matchFilter, setMatchFilter] = useState<'All' | 'Needs response' | 'Confirmed' | 'Rejected'>('All');
   const [responding, setResponding] = useState<Responding | null>(null);
   const [responseNote, setResponseNote] = useState('');
+  // delivery proof photos chosen in the "Confirm pickup" window (uploaded right after the pickup is confirmed)
+  const [proofFiles, setProofFiles] = useState<File[]>([]);
+  const [proofKind, setProofKind] = useState<ProofKind>('Delivered');
+  const [proofBusy, setProofBusy] = useState<string | null>(null); // "<scheduleId>:<kind>" while uploading from a card
   const [form, setForm] = useState(EMPTY_FORM);
   const [editingRequest, setEditingRequest] = useState<NgoRequest | null>(null);
 
@@ -327,22 +342,78 @@ export default function NGODashboard() {
     finally { setBusy(false); }
   }
 
-  // Confirm or reject a donor's pickup schedule. The donor sees the answer on their Matches page.
-  function openRespond(match: MatchedDonation, action: 'confirm' | 'reject') { setResponding({ match, action }); setResponseNote(''); }
+  // Confirm or reject a donor's pickup schedule. The donor sees the answer on their Matches / My Donations page.
+  function openRespond(match: MatchedDonation, action: 'confirm' | 'reject') { setResponding({ match, action }); setResponseNote(''); setProofFiles([]); setProofKind('Delivered'); }
+  function closeRespond() { setResponding(null); setProofFiles([]); }
+
+  // Photos picked in the confirm window (images only, at most MAX_PROOFS).
+  function onPickProofFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const chosen = Array.from(e.target.files || []).filter(f => f.type.startsWith('image/'));
+    e.target.value = '';
+    if (!chosen.length) { setNotice({ kind: 'error', text: 'Please choose image files (JPG, PNG or WebP).' }); return; }
+    setProofFiles(prev => {
+      const room = MAX_PROOFS - ((responding?.match.scheduleProofs || []).length) - prev.length;
+      if (chosen.length > room) setNotice({ kind: 'info', text: `Only ${MAX_PROOFS} photos are allowed for one pickup.` });
+      return [...prev, ...chosen.slice(0, Math.max(0, room))];
+    });
+  }
+
+  // Upload one proof photo for a confirmed pickup.
+  async function uploadProofFile(scheduleId: string, file: File, kind: ProofKind) {
+    const image = await resizeToDataUrl(file, 1280);
+    await api(`/api/ngo/pickup-requests/${encodeURIComponent(scheduleId)}/proofs`, { method: 'POST', body: JSON.stringify({ kind, image }) });
+  }
 
   async function submitResponse(event: FormEvent) {
     event.preventDefault();
     if (!responding?.match.scheduleId) return;
+    const { match, action } = responding;
+    const scheduleId = match.scheduleId!;
+    const files = action === 'confirm' ? proofFiles : [];
+    const kind = proofKind;
     setBusy(true); setNotice(null);
     try {
-      const result = await api<{ message?: string }>(`/api/ngo/pickup-requests/${encodeURIComponent(responding.match.scheduleId)}/respond`, {
-        method: 'PATCH', body: JSON.stringify({ action: responding.action, note: responseNote.trim() }),
+      const result = await api<{ message?: string }>(`/api/ngo/pickup-requests/${encodeURIComponent(scheduleId)}/respond`, {
+        method: 'PATCH', body: JSON.stringify({ action, note: responseNote.trim() }),
       });
-      setResponding(null); setResponseNote('');
-      await loadData('silent'); // reload so fulfilled / remaining update straight away
-      setNotice({ kind: 'success', text: result.message || (responding.action === 'confirm' ? 'Pickup confirmed.' : 'Pickup rejected.') });
+      // The pickup is now confirmed (scheduled). Upload the delivery proof photos that were chosen.
+      let uploaded = 0; let failed = 0; let lastError = '';
+      for (const file of files) {
+        try { await uploadProofFile(scheduleId, file, kind); uploaded += 1; }
+        catch (err) { failed += 1; lastError = err instanceof Error ? err.message : 'Upload failed.'; }
+      }
+      closeRespond(); setResponseNote('');
+      await loadData('silent'); // reload so fulfilled / remaining and photos update straight away
+      if (failed > 0) setNotice({ kind: 'error', text: `Pickup confirmed, but ${failed} photo${failed > 1 ? 's' : ''} could not be uploaded (${lastError}). You can add them again from the donation card.` });
+      else setNotice({ kind: 'success', text: `${result.message || (action === 'confirm' ? 'Pickup confirmed.' : 'Pickup rejected.')}${uploaded ? ` ${uploaded} proof photo${uploaded > 1 ? 's' : ''} uploaded for the donor.` : ''}` });
     } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Could not send your response.' }); }
     finally { setBusy(false); }
+  }
+
+  // Add more proof photos to an already confirmed pickup (until it is marked received).
+  async function onAddProofs(scheduleId: string, kind: ProofKind, e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files || []).filter(f => f.type.startsWith('image/'));
+    e.target.value = '';
+    if (!files.length) { setNotice({ kind: 'error', text: 'Please choose photos (JPG, PNG or WebP).' }); return; }
+    setProofBusy(`${scheduleId}:${kind}`); setNotice(null);
+    let uploaded = 0; let lastError = '';
+    for (const file of files) {
+      try { await uploadProofFile(scheduleId, file, kind); uploaded += 1; }
+      catch (err) { lastError = err instanceof Error ? err.message : 'Upload failed.'; break; }
+    }
+    await loadData('silent');
+    setProofBusy(null);
+    if (lastError) setNotice({ kind: uploaded ? 'info' : 'error', text: `${uploaded ? `${uploaded} photo${uploaded > 1 ? 's' : ''} uploaded. ` : ''}${lastError}` });
+    else setNotice({ kind: 'success', text: `${uploaded} photo${uploaded > 1 ? 's' : ''} uploaded. The donor can see ${uploaded > 1 ? 'them' : 'it'} in My Donations.` });
+  }
+
+  async function deleteProof(proofId: string) {
+    if (!window.confirm('Remove this photo?')) return;
+    setNotice(null);
+    try {
+      await api(`/api/ngo/proofs/${encodeURIComponent(proofId)}`, { method: 'DELETE' });
+      await loadData('silent');
+    } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Could not remove this photo.' }); }
   }
 
   // After the pickup/delivery, the NGO marks the donation as received. The donation becomes Completed.
@@ -503,11 +574,11 @@ export default function NGODashboard() {
           </section>}
 
           {section === 'Matched Donations' && <section className="panel p-5 sm:p-7">
-            <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-end"><div><h2 className="dh text-xl font-bold">Matched donations</h2><p className="text-xs text-[#5B6779]">Donations pledged to your requests, and open donations matching your categories. When a donor schedules a pickup, confirm or reject it here. Updates live.</p></div>
+            <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-end"><div><h2 className="dh text-xl font-bold">Matched donations</h2><p className="text-xs text-[#5B6779]">Donations pledged to your requests, and open donations matching your categories. When a donor schedules a pickup, confirm it (you can attach delivery proof photos) or reject it here. Updates live.</p></div>
               <div className="flex gap-2"><select value={matchFilter} onChange={e => setMatchFilter(e.target.value as typeof matchFilter)} className="field sm:w-44"><option>All</option><option>Needs response</option><option>Confirmed</option><option>Rejected</option></select><button className="ghost inline-flex items-center gap-2 px-3.5 py-2.5" onClick={() => void loadData('manual')} disabled={refreshing}><RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />Refresh</button></div></div>
             {matches.length === 0 ? <div className="mt-6"><Empty icon={HeartHandshake} title="No donations yet" detail="Donations appear here as soon as a donor pledges to one of your requests or donates an item in a category you requested." action="Create request" onAction={() => setSection('Create Request')} /></div>
               : visibleMatches.length === 0 ? <div className="mt-6"><Empty icon={PackageSearch} title="Nothing for this filter" detail="Try another filter to see more donations." /></div>
-              : <div className="mt-6 grid gap-4 lg:grid-cols-2">{visibleMatches.map(m => { const ss = m.scheduleStatus; const hasSchedule = !!m.scheduleId && !!ss; const proofs = m.scheduleProofs || []; const req = requestFor(m); const mu = matchUnit(m); return <article key={m.id} className={`rounded-xl border border-[#D9DFE7] p-5 ${newMatchIds.includes(m.id) ? 'flash' : ''}`} style={{ borderLeft: `4px solid ${CAT_COLORS[m.category] || '#94A3B8'}` }}>
+              : <div className="mt-6 grid gap-4 lg:grid-cols-2">{visibleMatches.map(m => { const ss = m.scheduleStatus; const hasSchedule = !!m.scheduleId && !!ss; const proofs = m.scheduleProofs || []; const req = requestFor(m); const mu = matchUnit(m); const isReceived = !!m.scheduleReceivedAt; return <article key={m.id} className={`rounded-xl border border-[#D9DFE7] p-5 ${newMatchIds.includes(m.id) ? 'flash' : ''}`} style={{ borderLeft: `4px solid ${CAT_COLORS[m.category] || '#94A3B8'}` }}>
                 <div className="flex items-start justify-between gap-3"><div><p className={`text-xs font-semibold ${m.matchType === 'pledged' ? 'text-[#0F9D8A]' : 'text-[#F26B1D]'}`}>{m.matchType === 'pledged' ? `Pledged to your request${m.requestItem ? `: ${m.requestItem}` : ''}` : 'Category match'}</p><h3 className="dh mt-1 text-xl font-bold">{m.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{m.category} · {m.condition || 'Condition not specified'}</p></div><Status value={m.status} /></div>
                 <div className="mt-4 grid grid-cols-2 gap-3 rounded-lg bg-[#F6F8FB] p-3 text-xs"><div><p className="text-[#5B6779]">Donor is giving</p><p className="dh mt-1 text-xl font-bold">{fmtQty(m.quantity, mu)}</p></div><div><p className="text-[#5B6779]">Pickup date</p><p className="mt-1 font-semibold">{dateLabel(m.pickupDate)}</p></div>
                   {req && <div className="col-span-2 border-t border-[#E4E9F0] pt-3">
@@ -518,7 +589,7 @@ export default function NGODashboard() {
                   <div className="col-span-2"><p className="text-[#5B6779]">Pickup location</p><p className="mt-1 flex items-start gap-1.5 font-semibold"><MapPin size={13} className="mt-0.5 shrink-0 text-slate-400" />{m.pickupAddress}</p></div></div>
 
                 {hasSchedule && <div className={`mt-3 rounded-lg border p-4 text-xs ${ss === 'Pending' ? 'border-amber-200 bg-amber-50 text-amber-900' : ss === 'Confirmed' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-rose-200 bg-rose-50 text-rose-800'}`}>
-                  <p className="flex items-center gap-2 font-semibold"><CalendarClock size={14} />{ss === 'Pending' ? 'Donor scheduled a pickup · waiting for your response' : ss === 'Confirmed' ? 'You confirmed this pickup' : 'You rejected this pickup'}</p>
+                  <p className="flex items-center gap-2 font-semibold"><CalendarClock size={14} />{ss === 'Pending' ? 'Donor scheduled a pickup · waiting for your response' : ss === 'Confirmed' ? (isReceived ? 'Pickup completed · marked as received' : 'Pickup confirmed and scheduled') : 'You rejected this pickup'}</p>
                   <div className="mt-2 grid gap-2 sm:grid-cols-3">
                     <div className="sm:col-span-3"><p className="opacity-70">Pickup location</p><p className="font-semibold">{m.schedulePickupAddress}</p></div>
                     <div><p className="opacity-70">Date</p><p className="font-semibold">{dateLabel(m.schedulePickupDate)}</p></div>
@@ -528,21 +599,37 @@ export default function NGODashboard() {
                   {ss !== 'Pending' && m.scheduleResponseNote && <p className="mt-2 opacity-80">Your note: {m.scheduleResponseNote}</p>}
                   {ss !== 'Pending' && m.scheduleRespondedAt && <p className="mt-1 opacity-70">Answered {dateLabel(m.scheduleRespondedAt)}</p>}
                   {ss === 'Confirmed' && <div className="mt-3 border-t border-emerald-200 pt-3">
-                    <p className="flex items-center gap-2 font-semibold"><Camera size={14} /> Delivery proof from the donor ({proofs.length})</p>
-                    {proofs.length === 0 ? <p className="mt-1 opacity-80">No photos uploaded yet. The donor can upload pickup and delivery photos here.</p>
-                      : <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">{proofs.map(p => <a key={p.id} href={`${API_BASE}/api/proofs/${p.id}/image`} target="_blank" rel="noreferrer" className="group block overflow-hidden rounded-lg border border-emerald-200 bg-white"><img src={`${API_BASE}/api/proofs/${p.id}/image`} alt={`${p.kind} photo`} loading="lazy" className="h-24 w-full object-cover transition group-hover:opacity-90" /><span className="block px-2 py-1 text-[10px] font-semibold text-emerald-800">{p.kind === 'Pickup' ? 'Pickup photo' : 'Delivery photo'} · {dateLabel(p.createdAt)}</span></a>)}</div>}
-                    {m.scheduleReceivedAt ? <p className="mt-3 flex items-center gap-1.5 font-semibold"><CheckCircle2 size={14} /> You marked this as received on {dateLabel(m.scheduleReceivedAt)}</p>
+                    <p className="flex items-center gap-2 font-semibold"><Camera size={14} /> Delivery proof photos ({proofs.length}/{MAX_PROOFS})</p>
+                    <p className="mt-1 opacity-80">{isReceived ? 'These photos are visible to the donor in My Donations.' : 'The donor sees these photos in My Donations → View details.'}</p>
+                    {proofs.length === 0 ? <p className="mt-2 opacity-80">No photos uploaded yet.</p>
+                      : <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">{proofs.map(p => <div key={p.id} className="relative overflow-hidden rounded-lg border border-emerald-200 bg-white">
+                        <a href={`${API_BASE}/api/proofs/${p.id}/image`} target="_blank" rel="noreferrer" className="group block"><img src={`${API_BASE}/api/proofs/${p.id}/image`} alt={`${p.kind} photo`} loading="lazy" className="h-24 w-full object-cover transition group-hover:opacity-90" /><span className="block px-2 py-1 text-[10px] font-semibold text-emerald-800">{p.kind === 'Pickup' ? 'Pickup photo' : 'Delivery photo'} · {dateLabel(p.createdAt)}</span></a>
+                        {!isReceived && <button type="button" onClick={() => void deleteProof(p.id)} aria-label="Remove photo" className="absolute right-1 top-1 rounded bg-white/90 p-1 text-rose-600 hover:bg-white"><Trash2 size={12} /></button>}
+                      </div>)}</div>}
+                    {!isReceived && proofs.length < MAX_PROOFS && m.scheduleId && <div className="mt-3 grid grid-cols-2 gap-2">{(['Pickup', 'Delivered'] as const).map(kind => { const key = `${m.scheduleId}:${kind}`; const working = proofBusy === key; return <label key={kind} className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-emerald-300 bg-white px-3 py-2.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-50 ${working ? 'pointer-events-none opacity-60' : ''}`}><Camera size={14} />{working ? 'Uploading…' : `Add ${kind === 'Pickup' ? 'pickup' : 'delivery'} photos`}<input type="file" multiple accept="image/jpeg,image/png,image/webp,image/*" className="sr-only" onChange={e => void onAddProofs(m.scheduleId!, kind, e)} /></label>; })}</div>}
+                    {isReceived ? <p className="mt-3 flex items-center gap-1.5 font-semibold"><CheckCircle2 size={14} /> You marked this as received on {dateLabel(m.scheduleReceivedAt)}</p>
                       : <button disabled={busy} onClick={() => void markReceived(m)} className="btn mt-3 inline-flex w-full items-center justify-center gap-2 px-4 py-2.5 text-xs"><Check size={14} /> Mark as received</button>}
                   </div>}
                   {ss === 'Pending' && <div className="mt-3 flex flex-col gap-2 sm:flex-row"><button disabled={busy} onClick={() => openRespond(m, 'confirm')} className="btn inline-flex flex-1 items-center justify-center gap-2 px-4 py-2.5 text-xs"><Check size={14} /> Confirm pickup</button><button disabled={busy} onClick={() => openRespond(m, 'reject')} className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-rose-200 bg-white px-4 py-2.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><XCircle size={14} /> Reject</button></div>}
                 </div>}
               </article>; })}</div>}
 
-            {responding && <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitResponse} className="w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
-              <div className="flex items-start justify-between gap-4"><div><p className={`text-xs font-semibold ${responding.action === 'confirm' ? 'text-[#0F9D8A]' : 'text-rose-600'}`}>{responding.action === 'confirm' ? 'Confirm pickup' : 'Reject pickup'}</p><h3 className="dh mt-1 text-xl font-bold">{responding.match.itemName} · {fmtQty(responding.match.quantity, matchUnit(responding.match))}</h3><p className="mt-1 text-xs text-[#5B6779]">{dateLabel(responding.match.schedulePickupDate)} at {timeLabel(responding.match.schedulePickupTime)} · {responding.match.schedulePickupAddress}</p></div><button type="button" onClick={() => setResponding(null)} className="rounded-lg p-2 hover:bg-slate-100" aria-label="Close"><X size={18} /></button></div>
+            {responding && <div className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitResponse} className="my-auto w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
+              <div className="flex items-start justify-between gap-4"><div><p className={`text-xs font-semibold ${responding.action === 'confirm' ? 'text-[#0F9D8A]' : 'text-rose-600'}`}>{responding.action === 'confirm' ? 'Confirm & schedule pickup' : 'Reject pickup'}</p><h3 className="dh mt-1 text-xl font-bold">{responding.match.itemName} · {fmtQty(responding.match.quantity, matchUnit(responding.match))}</h3><p className="mt-1 text-xs text-[#5B6779]">{dateLabel(responding.match.schedulePickupDate)} at {timeLabel(responding.match.schedulePickupTime)} · {responding.match.schedulePickupAddress}</p></div><button type="button" onClick={closeRespond} className="rounded-lg p-2 hover:bg-slate-100" aria-label="Close"><X size={18} /></button></div>
               <div className="mt-5"><Field label={responding.action === 'confirm' ? 'Message to the donor (optional)' : 'Reason for rejecting (optional)'}><textarea rows={3} maxLength={300} value={responseNote} onChange={e => setResponseNote(e.target.value)} placeholder={responding.action === 'confirm' ? 'Who will collect, any instructions…' : 'For example: nobody is available at that time, please pick another day.'} className="field resize-y" /></Field></div>
-              <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setResponding(null)} className="ghost px-4 py-3">Cancel</button><button disabled={busy} className={`inline-flex items-center justify-center gap-2 px-5 py-3 text-sm ${responding.action === 'confirm' ? 'btn' : 'rounded-lg bg-rose-600 font-semibold text-white hover:bg-rose-700 disabled:opacity-50'}`}>{busy ? 'Sending…' : responding.action === 'confirm' ? 'Confirm pickup' : 'Reject pickup'}</button></div>
-              <p className="mt-3 text-[11px] text-[#5B6779]">{responding.action === 'confirm' ? 'Confirming adds this donation to the fulfilled quantity of your request. ' : ''}The donor sees your answer on their Matches page.</p></form></div>}
+
+              {responding.action === 'confirm' && <div className="mt-4 rounded-lg border border-dashed border-[#9AA5B5] bg-[#F6F8FB] p-4">
+                <p className="flex items-center gap-2 text-xs font-semibold"><Camera size={14} className="text-[#0F9D8A]" /> Delivery proof photos (optional, up to {MAX_PROOFS})</p>
+                <p className="mt-1 text-[11px] leading-4 text-[#5B6779]">Add pickup or delivery related photos as proof. After you confirm, the donor sees them in My Donations → View details.</p>
+                <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                  <select value={proofKind} onChange={e => setProofKind(e.target.value as ProofKind)} className="field sm:w-44" aria-label="Photo type"><option value="Delivered">Delivery photos</option><option value="Pickup">Pickup photos</option></select>
+                  <label className="ghost inline-flex flex-1 cursor-pointer items-center justify-center gap-2 px-3 py-2.5"><Plus size={14} /> Choose photos<input type="file" multiple accept="image/jpeg,image/png,image/webp,image/*" className="sr-only" onChange={onPickProofFiles} /></label>
+                </div>
+                {proofFiles.length > 0 && <ul className="mt-3 space-y-1.5">{proofFiles.map((f, i) => <li key={`${f.name}-${i}`} className="flex items-center justify-between gap-2 rounded-md border border-[#E4E9F0] bg-white px-2.5 py-1.5 text-[11px]"><span className="flex min-w-0 items-center gap-1.5"><Camera size={12} className="shrink-0 text-[#0F9D8A]" /><span className="truncate">{f.name}</span><span className="shrink-0 text-[#5B6779]">{(f.size / 1024).toFixed(0)} KB</span></span><button type="button" onClick={() => setProofFiles(prev => prev.filter((_, idx) => idx !== i))} aria-label="Remove photo" className="shrink-0 rounded p-0.5 text-rose-600 hover:bg-rose-50"><X size={13} /></button></li>)}</ul>}
+              </div>}
+
+              <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={closeRespond} className="ghost px-4 py-3">Cancel</button><button disabled={busy} className={`inline-flex items-center justify-center gap-2 px-5 py-3 text-sm ${responding.action === 'confirm' ? 'btn' : 'rounded-lg bg-rose-600 font-semibold text-white hover:bg-rose-700 disabled:opacity-50'}`}>{busy ? (responding.action === 'confirm' && proofFiles.length ? 'Confirming & uploading…' : 'Sending…') : responding.action === 'confirm' ? 'Confirm & mark scheduled' : 'Reject pickup'}</button></div>
+              <p className="mt-3 text-[11px] text-[#5B6779]">{responding.action === 'confirm' ? 'Confirming marks the pickup as scheduled and adds this donation to the fulfilled quantity of your request. ' : ''}The donor sees your answer on their Matches and My Donations pages.</p></form></div>}
           </section>}
 
           {section === 'Settings' && <section className="panel w-full max-w-none p-5 sm:p-6 lg:p-8">

@@ -2,13 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard, PackagePlus, ScanLine, HeartHandshake, History, UserRound, LogOut, Bell, Search,
   ArrowUpRight, CheckCircle2, Truck, Leaf, Menu, X, ChevronRight, CircleHelp, ShieldCheck, Activity, Boxes,
-  GitMerge, Phone, MapPin, CalendarClock, Building2, Clock, Camera, Trash2, RefreshCw
+  GitMerge, Phone, MapPin, CalendarClock, Building2, Clock, Camera, Trash2, RefreshCw,
+  PenLine, ImagePlus, Video, Mic, Sparkles, Gauge, Eye
 } from 'lucide-react';
 
 type Role = 'donor' | 'ngo' | 'admin';
 type User = { id: string; email: string; role: Role; displayName: string };
 type Notice = { type: 'success' | 'error' | 'info'; text: string };
-type Section = 'Overview' | 'Donate Items' | 'AI Item Scanner' | 'My Donations' | 'NGO Requests' | 'Matches' | 'Delivery Proof' | 'Profile & Settings';
+// "AI Item Scanner" is merged into "Donate Items": one page, four ways to fill the same donation manifest.
+// "Delivery Proof" page was removed: proof photos are uploaded by the NGO and shown in My Donations > View details.
+type Section = 'Overview' | 'Donate Items' | 'My Donations' | 'NGO Requests' | 'Matches' | 'Profile & Settings';
+type InputMode = 'manual' | 'upload' | 'camera' | 'speech';
 
 const API_BASE = ((import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || 'http://localhost:4000').replace(/\/+$/, '');
 
@@ -46,8 +50,29 @@ const removeUnit = (key: string) => { try { const m = readUnits(); delete m[key]
 const getDonationUnit = (d: any): string => d?.unit || d?.quantityUnit || d?.quantity_unit || (d?.id != null ? readUnits()[`d:${d.id}`] : '') || 'pcs';
 const fmtQty = (q: unknown, u?: string) => `${q ?? 0} ${u || 'pcs'}`;
 
+// The donor-facing label of a donation status. A pickup confirmed by the NGO shows as "Pickup scheduled",
+// and a pickup the NGO marked as received shows as "Completed".
+const isDonationCompleted = (d: any) => d?.status === 'Completed' || Boolean(d?.schedule?.receivedAt);
+const statusKey = (d: any): string => isDonationCompleted(d) ? 'Completed' : d?.status || 'Pending';
+const statusLabel = (d: any): string => {
+  if (isDonationCompleted(d)) return 'Completed';
+  if (d?.status === 'Scheduled' || d?.schedule?.status === 'Confirmed') return 'Pickup scheduled';
+  return d?.status || 'Pending';
+};
+const statusColor = (d: any): string => {
+  const k = statusLabel(d) === 'Pickup scheduled' ? 'Scheduled' : statusKey(d);
+  return STATUS_COLORS[k] || '#94A3B8';
+};
+
+/*
+  NOTE: the Google Fonts @import was removed from this CSS string because it blocks rendering.
+  Put this in the <head> of index.html (IBM Plex Mono is new, used by the industrial intake console):
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@500;600;700;800&family=IBM+Plex+Mono:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+*/
 const CSS = `
-@import url('https://fonts.googleapis.com/css2?family=Barlow:wght@500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
 .dd{box-sizing:border-box;width:100%;min-width:0;--ink:#0E1726;--ink2:#16233A;--canvas:#EDF0F4;--line:#D9DFE7;--muted:#5B6779;--orange:#F26B1D;--teal:#0F9D8A;--blue:#2F5BEA;
 font-family:'IBM Plex Sans',system-ui,sans-serif;background:var(--canvas);color:var(--ink)}
 .dd *{box-sizing:border-box}
@@ -55,6 +80,7 @@ font-family:'IBM Plex Sans',system-ui,sans-serif;background:var(--canvas);color:
 .dd main>div{width:100%;max-width:none}
 @media(max-width:640px){.dd main>div{padding:12px}.dd .panel{border-radius:9px}}
 .dd .dh{font-family:'Barlow',sans-serif;letter-spacing:-.01em}
+.dd .mono{font-family:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,monospace}
 .dd .panel{background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 1px 0 rgba(14,23,38,.04)}
 .dd .field{width:100%;border:1px solid var(--line);background:#fff;border-radius:8px;padding:.65rem .85rem;font-size:.875rem;color:var(--ink);outline:none}
 .dd .field:focus{border-color:var(--orange);box-shadow:0 0 0 3px rgba(242,107,29,.15)}
@@ -67,12 +93,45 @@ font-family:'IBM Plex Sans',system-ui,sans-serif;background:var(--canvas);color:
 @keyframes draw{from{stroke-dashoffset:var(--len)}to{stroke-dashoffset:0}}
 @keyframes rise{from{transform:scaleY(0)}to{transform:scaleY(1)}}
 @keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+@keyframes beltmove{from{background-position:0 0}to{background-position:48px 0}}
+@keyframes flash{0%{box-shadow:0 0 0 0 rgba(242,107,29,.85)}60%{box-shadow:0 0 0 10px rgba(242,107,29,.25)}100%{box-shadow:0 0 0 0 rgba(242,107,29,0)}}
 .dd .line-anim{stroke-dasharray:var(--len);animation:draw 1.4s ease-out both}
 .dd .bar-anim{transform-origin:bottom;animation:rise .8s ease-out both}
 .dd .scan{position:absolute;inset:0 auto 0 0;width:35%;background:linear-gradient(90deg,transparent,rgba(242,107,29,.25),transparent);animation:sweep 2.6s linear infinite}
 .dd tbody tr:hover{background:#F6F8FB}
+
+/* ---- Industrial donation intake console ---- */
+.dd .hazard{background:repeating-linear-gradient(-45deg,#F26B1D 0 12px,#0E1726 12px 24px)}
+.dd .hazard.moving{animation:beltmove 1.4s linear infinite}
+.dd .ind{position:relative;background:#fff;border:2px solid var(--ink);border-radius:4px;overflow:hidden}
+.dd .ind.flash{animation:flash 1.4s ease-out}
+.dd .ind-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem;background:var(--ink);color:#fff;padding:.65rem 1rem;border-bottom:2px solid var(--orange)}
+.dd .ind-tag{font-size:.68rem;letter-spacing:.16em;color:#F9A66E}
+.dd .led{display:inline-block;width:.6rem;height:.6rem;border-radius:9999px;background:#475569;border:1px solid rgba(255,255,255,.35)}
+.dd .led.on{background:#22C55E;box-shadow:0 0 9px #22C55E}
+.dd .led.busy{background:#F59E0B;box-shadow:0 0 9px #F59E0B}
+.dd .ind .field{border:1.5px solid #9AA5B5;border-radius:3px;background:#FBFCFD}
+.dd .ind .field:focus{border-color:var(--orange);box-shadow:0 0 0 3px rgba(242,107,29,.18);background:#fff}
+.dd .mode-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.35rem;padding:.8rem .25rem;border:2px solid var(--ink);border-radius:3px;background:#fff;color:var(--ink);font-size:.72rem;font-weight:700;transition:transform .12s,background .12s,box-shadow .12s}
+.dd .mode-btn:hover{background:#FFF4EC}
+.dd .mode-btn.on{background:var(--orange);color:#fff;box-shadow:inset 0 -4px 0 rgba(14,23,38,.35)}
+.dd .seg{flex:1;height:.55rem;background:#334155;border-radius:1px}
+.dd .seg.on{background:var(--orange)}
+.dd .plate{border:1.5px dashed #9AA5B5;border-radius:3px;background:#F6F8FB}
+.dd .submit-bar{position:relative;display:flex;align-items:center;justify-content:center;gap:.6rem;width:100%;padding:1rem 1.25rem;background:var(--ink);color:#fff;font-weight:700;font-size:.9rem;border-radius:3px;border:2px solid var(--ink);box-shadow:inset 0 -5px 0 var(--orange);transition:background .15s,transform .15s}
+.dd .submit-bar:hover:not(:disabled){background:#16233A;transform:translateY(-1px)}
+.dd .submit-bar:disabled{opacity:.55}
 @media(prefers-reduced-motion:reduce){.dd *{animation:none!important;transition:none!important}}
 `;
+
+// The clock lives in its own tiny component, so ticking every second re-renders only this text,
+// not the whole dashboard.
+// NOTE: named "LiveClock" (not "Clock") because "Clock" is already the lucide-react icon imported above.
+function LiveClock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
+  return <>{now.toLocaleTimeString('en-IN')}</>;
+}
 
 function useCountUp(target: number, ms = 900) {
   const [v, setV] = useState(0);
@@ -113,6 +172,8 @@ export default function DonorDashboard() {
   // ---- edit donation ----
   const [editTarget, setEditTarget] = useState<any | null>(null);
   const [editForm, setEditForm] = useState({ itemName: '', customItem: '', quantity: '1', unit: 'pcs', condition: 'Good', pickupAddress: '', pickupDate: '' });
+  // ---- view details (id only, so the window always shows the latest data after a refresh) ----
+  const [detailId, setDetailId] = useState<string | null>(null);
   const [condition, setCondition] = useState('Good');
   const [pickupAddress, setPickupAddress] = useState('');
   const [pickupDate, setPickupDate] = useState('');
@@ -126,12 +187,14 @@ export default function DonorDashboard() {
   const [requestPickupDate, setRequestPickupDate] = useState('');
   const [requestSearch, setRequestSearch] = useState('');
   const [requestCategory, setRequestCategory] = useState('All');
-  const [now, setNow] = useState(new Date());
   const [lastSync, setLastSync] = useState<Date | null>(null);
   const [scanPreview, setScanPreview] = useState<string | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
   const [scanResult, setScanResult] = useState<any | null>(null);
-  const [scanMode, setScanMode] = useState<'upload' | 'camera' | 'speech'>('upload');
+  const [scanMode, setScanMode] = useState<InputMode>('manual');
+  const [aiFilled, setAiFilled] = useState(false);
+  const [manifestFlash, setManifestFlash] = useState(false); // highlights the manifest after "Re-apply"
+  const [reapplyMsg, setReapplyMsg] = useState('');           // small inline confirmation next to the button
   const [cameraActive, setCameraActive] = useState(false);
   const [speechActive, setSpeechActive] = useState(false);
   const [speechTranscript, setSpeechTranscript] = useState('');
@@ -139,6 +202,7 @@ export default function DonorDashboard() {
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const speechRecognitionRef = useRef<any>(null);
+  const manifestRef = useRef<HTMLDivElement | null>(null);
 
   // ---- Matches panel state ----
   const [matchSearch, setMatchSearch] = useState('');
@@ -149,15 +213,12 @@ export default function DonorDashboard() {
   const [schedTime, setSchedTime] = useState('10:00');
   const [schedNote, setSchedNote] = useState('');
   const [schedules, setSchedules] = useState<Record<string, any>>({});
-  const [proofBusy, setProofBusy] = useState<string | null>(null); // "<scheduleId>:<kind>" while uploading
-
-  useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const response = await fetch(`${API_BASE}/api/auth/me`, { credentials: 'include' });
+        const response = await fetch(`${API_BASE}/api/auth/me`, { credentials: 'include', signal: AbortSignal.timeout(8000) });
         if (!response.ok) throw new Error('Your session is missing or has expired. Please sign in again.');
         const data = await response.json();
         if (data.user?.role !== 'donor') throw new Error('This dashboard is available to donor accounts only.');
@@ -302,9 +363,6 @@ export default function DonorDashboard() {
       .sort((a: any, b: any) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }, [matches]);
 
-  // Pickups the NGO confirmed: these get the delivery proof upload (until the NGO marks them received).
-  const deliveries = useMemo(() => donations.filter(d => d.schedule?.status === 'Confirmed'), [donations]);
-  const awaitingProofCount = deliveries.filter(d => !d.schedule.receivedAt && (d.schedule.proofs || []).length === 0).length;
   const matchCount = matches.length;
   const unscheduledCount = matches.filter(m => !m.schedule || m.schedule.status === 'Rejected').length;
 
@@ -315,15 +373,18 @@ export default function DonorDashboard() {
     return okFilter && text.includes(matchSearch.trim().toLowerCase());
   }), [matches, matchSearch, matchFilter]);
 
-  const nav: { label: Section; icon: React.ElementType; badge?: number }[] = [
-    { label: 'Overview', icon: LayoutDashboard }, { label: 'Donate Items', icon: PackagePlus },
-    { label: 'AI Item Scanner', icon: ScanLine }, { label: 'My Donations', icon: History },
+  const nav: { label: Section; icon: React.ElementType; badge?: number; tag?: string }[] = [
+    { label: 'Overview', icon: LayoutDashboard },
+    { label: 'Donate Items', icon: PackagePlus, tag: 'AI' },
+    { label: 'My Donations', icon: History },
     { label: 'NGO Requests', icon: HeartHandshake }, { label: 'Matches', icon: GitMerge, badge: matchCount },
-    { label: 'Delivery Proof', icon: Camera, badge: awaitingProofCount },
     { label: 'Profile & Settings', icon: UserRound },
   ];
 
-  const visibleDonations = useMemo(() => donations.filter(d => `${d.itemName} ${d.type} ${d.status}`.toLowerCase().includes(search.toLowerCase())), [donations, search]);
+  const visibleDonations = useMemo(() => donations.filter(d => `${d.itemName} ${d.type} ${d.status} ${statusLabel(d)}`.toLowerCase().includes(search.toLowerCase())), [donations, search]);
+
+  // The donation shown in the View details window (always the latest copy from the API).
+  const detailDonation = useMemo(() => detailId ? donations.find(d => String(d.id) === String(detailId)) || null : null, [donations, detailId]);
 
   // ---- real analytics from donations ----
   const analytics = useMemo(() => {
@@ -338,16 +399,22 @@ export default function DonorDashboard() {
       const raw = d.createdAt || d.pickupDate; const dt = raw ? new Date(raw) : null;
       if (dt && !isNaN(+dt)) { const m = months.find(x => x.key === `${dt.getFullYear()}-${dt.getMonth()}`); if (m) { m.count += 1; m.qty += Number(d.quantity) || 0; } }
       const c = d.type || d.category || 'Other'; cats[c] = (cats[c] || 0) + 1;
-      status[d.status || 'Pending'] = (status[d.status || 'Pending'] || 0) + 1;
+      const sk = statusKey(d);
+      status[sk] = (status[sk] || 0) + 1;
     });
     return { months, cats, status };
   }, [donations]);
 
   const pending = donations.filter(d => d.status === 'Pending').length;
-  const completed = donations.filter(d => d.status === 'Completed').length;
+  const completed = donations.filter(d => isDonationCompleted(d)).length;
   const spark = analytics.months.map(m => m.count);
 
   useEffect(() => { if (user && section === 'NGO Requests') void loadNgoRequests(); }, [user, section]);
+
+  // Leaving the Donate page must switch the camera and microphone off.
+  useEffect(() => {
+    if (section !== 'Donate Items') { stopCamera(); stopSpeechRecognition(); }
+  }, [section]);
 
   const filteredNgoRequests = useMemo(() => ngoRequests.filter(r => {
     const text = `${r.itemName || ''} ${r.category || ''} ${r.ngoName || ''} ${r.location || ''}`.toLowerCase();
@@ -419,6 +486,51 @@ export default function DonorDashboard() {
     return c.toDataURL('image/jpeg', 0.85);
   }
 
+  // Fill the manifest (the donation form on the same page) from an AI result.
+  function applyScanResultToDonation(result: any) {
+    const known = ITEM_TO_CATEGORY[result.itemName];
+    if (known) { setItemName(result.itemName); setCustomItem(''); }
+    else { setItemName('Others'); setCustomItem(result.customName || result.itemName || ''); }
+    if (['New', 'Like new', 'Good', 'Fair'].includes(result.condition)) setCondition(result.condition);
+    setQuantity(String(Math.max(1, Math.min(10000, Math.round(Number(result.quantity) || 1)))));
+    setUnit(result.unit && UNITS.includes(result.unit) ? result.unit : unitFor(result.itemName));
+    if (result.pickupAddress) setPickupAddress(String(result.pickupAddress).slice(0, 300));
+    if (result.pickupDate) setPickupDate(result.pickupDate);
+  }
+
+  // "Re-apply to manifest" button.
+  // It copies the AI reading (item, quantity, unit, condition...) back into the manifest form,
+  // which is useful after you changed the form by hand and want the AI values back.
+  // It now ALWAYS gives visible feedback: scrolls to the manifest, flashes it, and shows a message.
+  function reapplyScanToManifest() {
+    if (!scanResult) return;
+    applyScanResultToDonation(scanResult);
+    setAiFilled(true);
+    setNotice(null);
+    setManifestFlash(false);
+    window.setTimeout(() => {
+      setManifestFlash(true);
+      manifestRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 30);
+    setReapplyMsg('Applied to manifest ✓ (see Station 02)');
+    window.setTimeout(() => setManifestFlash(false), 1700);
+    window.setTimeout(() => setReapplyMsg(''), 4000);
+  }
+
+  // Every AI method (photo, live camera, voice) ends here: fill the form on this same page.
+  function handleScanOutcome(result: any, source: 'photo' | 'camera' | 'voice') {
+    setScanResult(result);
+    applyScanResultToDonation(result);
+    setAiFilled(true);
+    setNotice({
+      type: 'success',
+      text: source === 'voice'
+        ? 'Voice details understood and filled into the manifest. Review them and add any missing pickup details.'
+        : 'AI read your item and filled the manifest. The quantity is an estimate, so please check it, then add the pickup address and date.',
+    });
+    window.setTimeout(() => { if (window.innerWidth < 1280) manifestRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 80);
+  }
+
   async function onPickImage(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]; e.target.value = '';
     if (!file) return;
@@ -430,7 +542,7 @@ export default function DonorDashboard() {
       const r = await fetch(`${API_BASE}/api/scan`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image: dataUrl }), signal: AbortSignal.timeout(45000) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.message || 'Could not analyze this image.');
-      setScanResult(d.result);
+      handleScanOutcome(d.result, 'photo');
     } catch (err) {
       const timedOut = err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
       setNotice({ type: 'error', text: timedOut ? 'The scan took too long. Check that the backend is running, then try again.' : err instanceof Error ? err.message : 'Could not analyze this image.' });
@@ -483,7 +595,7 @@ export default function DonorDashboard() {
       const response = await fetch(`${API_BASE}/api/scan`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image }), signal: AbortSignal.timeout(45000) });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.message || 'Could not analyze the captured image.');
-      setScanResult(data.result);
+      handleScanOutcome(data.result, 'camera');
     } catch (error) {
       setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not analyze the captured image.' });
     } finally { setScanBusy(false); }
@@ -531,68 +643,23 @@ export default function DonorDashboard() {
       const response = await fetch(`${API_BASE}/api/scan/speech`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript }), signal: AbortSignal.timeout(45000) });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.message || 'Could not understand the donation details.');
-      const result = data.result;
-      setScanResult(result);
       setScanPreview(null);
-      applyScanResultToDonation(result);
-      setNotice({ type: 'success', text: 'Voice details understood and filled into the donation form. Review the details and complete pickup information.' });
+      handleScanOutcome(data.result, 'voice');
     } catch (error) {
       setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Could not process speech.' });
     } finally { setSpeechBusy(false); }
   }
 
-  function applyScanResultToDonation(result: any) {
-    const known = ITEM_TO_CATEGORY[result.itemName];
-    if (known) { setItemName(result.itemName); setCustomItem(''); }
-    else { setItemName('Others'); setCustomItem(result.customName || result.itemName || ''); }
-    if (['New', 'Like new', 'Good', 'Fair'].includes(result.condition)) setCondition(result.condition);
-    setQuantity(String(Math.max(1, Math.min(10000, Math.round(Number(result.quantity) || 1)))));
-    setUnit(result.unit && UNITS.includes(result.unit) ? result.unit : unitFor(result.itemName));
-    if (result.pickupAddress) setPickupAddress(String(result.pickupAddress).slice(0, 300));
-    if (result.pickupDate) setPickupDate(result.pickupDate);
-    setSection('Donate Items');
+  function changeMode(mode: InputMode) {
+    setScanMode(mode);
+    if (mode !== 'camera') stopCamera();
+    if (mode !== 'speech') stopSpeechRecognition();
   }
 
   useEffect(() => () => {
     cameraStreamRef.current?.getTracks().forEach(track => track.stop());
     try { speechRecognitionRef.current?.stop(); } catch { /* cleanup */ }
   }, []);
-
-  function useScanResult() {
-    if (!scanResult) return;
-    applyScanResultToDonation(scanResult);
-    setNotice({ type: 'info', text: 'Item details filled from your scan. The quantity is an AI estimate, so please check it. Then add the pickup address and date.' });
-  }
-
-  // Upload a pickup/delivery photo for a confirmed pickup. The NGO sees it on its Matched Donations page.
-  async function uploadProof(scheduleId: string, kind: 'Pickup' | 'Delivered', e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]; e.target.value = '';
-    if (!file) return;
-    if (!file.type.startsWith('image/')) { setNotice({ type: 'error', text: 'Please choose a photo (JPG, PNG or WebP).' }); return; }
-    setProofBusy(`${scheduleId}:${kind}`); setNotice(null);
-    try {
-      const image = await resizeToDataUrl(file, 1280);
-      const response = await fetch(`${API_BASE}/api/donor/matches/${encodeURIComponent(scheduleId)}/proofs`, {
-        method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, image }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.message || 'Could not upload this photo.');
-      await fetchDonations(true);
-      setNotice({ type: 'success', text: data.message || 'Photo uploaded.' });
-    } catch (err) { setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Could not upload this photo.' }); }
-    finally { setProofBusy(null); }
-  }
-
-  async function deleteProof(proofId: string) {
-    if (!window.confirm('Remove this photo?')) return;
-    setNotice(null);
-    try {
-      const response = await fetch(`${API_BASE}/api/donor/proofs/${encodeURIComponent(proofId)}`, { method: 'DELETE', credentials: 'include' });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.message || 'Could not remove this photo.');
-      await fetchDonations(true);
-    } catch (err) { setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Could not remove this photo.' }); }
-  }
 
   // Sirf Pending donation (jiska pickup schedule nahi bana) edit/delete ho sakti hai.
   const canModify = (d: any) => d.status === 'Pending' && !d.schedule;
@@ -682,6 +749,7 @@ export default function DonorDashboard() {
       if (newDonationId != null) saveUnit(`d:${newDonationId}`, unit);
       await fetchDonations(true);
       setItemName(''); setCustomItem(''); setQuantity('1'); setUnit('pcs'); setCondition('Good'); setPickupAddress(''); setPickupDate('');
+      setScanResult(null); setScanPreview(null); setAiFilled(false); setSpeechTranscript(''); setScanMode('manual'); setReapplyMsg('');
       setNotice({ type: 'success', text: data.message || 'Donation saved successfully.' });
       setSection('My Donations');
     } catch (e) { setNotice({ type: 'error', text: e instanceof Error ? e.message : 'Donation could not be saved.' }); }
@@ -702,6 +770,23 @@ export default function DonorDashboard() {
 
   const fmtDate = (v?: string) => { if (!v) return '—'; const d = new Date(String(v).length === 10 ? `${v}T00:00:00` : v); return isNaN(+d) ? '—' : d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }); };
   const fmtTime = (v?: string) => { if (!v) return '—'; const [h, m] = v.split(':').map(Number); if (isNaN(h)) return v; const d = new Date(); d.setHours(h, m || 0); return d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }); };
+  const fmtDateTime = (v?: string) => { if (!v) return '—'; const d = new Date(v); return isNaN(+d) ? '—' : d.toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }); };
+
+  // ---- donation manifest readiness (4 required checks) ----
+  const manifestChecks = [
+    { label: 'Item', ok: itemName === 'Others' ? customItem.trim().length > 0 : itemName !== '' },
+    { label: 'Quantity', ok: Number.isInteger(Number(quantity)) && Number(quantity) >= 1 && Number(quantity) <= 10000 },
+    { label: 'Address', ok: pickupAddress.trim().length >= 5 },
+    { label: 'Date', ok: pickupDate !== '' },
+  ];
+  const readyCount = manifestChecks.filter(c => c.ok).length;
+  const stationLed = scanBusy || speechBusy ? 'busy' : cameraActive || speechActive ? 'on' : '';
+  const MODES: { id: InputMode; label: string; icon: React.ElementType }[] = [
+    { id: 'manual', label: 'Manual', icon: PenLine },
+    { id: 'upload', label: 'Photo', icon: ImagePlus },
+    { id: 'camera', label: 'Camera', icon: Video },
+    { id: 'speech', label: 'Voice', icon: Mic },
+  ];
 
   return <div className="dd h-screen min-h-0 overflow-hidden">
     <style>{CSS}</style>
@@ -712,7 +797,7 @@ export default function DonorDashboard() {
           <button onClick={() => setSection('Overview')} className="flex items-center gap-3 text-left"><span className="grid h-9 w-9 place-items-center rounded-lg bg-[#F26B1D] text-white"><Boxes size={19} /></span><span><b className="dh block text-[16px] leading-none text-white">AI-Bridge</b><small className="text-[11px] text-slate-400">Donor workspace</small></span></button>
           <button onClick={() => setMobileMenu(false)} className="lg:hidden"><X size={19} /></button>
         </div>
-        <nav className="flex-1 space-y-1 px-3 py-5">{nav.map(n => { const on = section === n.label; return <button key={n.label} onClick={() => { setSection(n.label); setMobileMenu(false); setNotice(null); }} className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-[13px] font-medium transition ${on ? 'bg-white/10 text-white shadow-[inset_3px_0_0_#F26B1D]' : 'hover:bg-white/5 hover:text-white'}`}><n.icon size={17} /><span className="flex-1">{n.label}</span>{!!n.badge && <span className="rounded-full bg-[#F26B1D] px-1.5 py-0.5 text-[10px] font-bold leading-none text-white tabular-nums">{n.badge}</span>}{on && <ChevronRight size={14} />}</button>; })}</nav>
+        <nav className="flex-1 space-y-1 px-3 py-5">{nav.map(n => { const on = section === n.label; return <button key={n.label} onClick={() => { setSection(n.label); setMobileMenu(false); setNotice(null); }} className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-[13px] font-medium transition ${on ? 'bg-white/10 text-white shadow-[inset_3px_0_0_#F26B1D]' : 'hover:bg-white/5 hover:text-white'}`}><n.icon size={17} /><span className="flex-1">{n.label}</span>{n.tag && <span className="mono inline-flex items-center gap-1 rounded-sm border border-[#F26B1D]/60 px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wider text-[#F9A66E]"><Sparkles size={9} />{n.tag}</span>}{!!n.badge && <span className="rounded-full bg-[#F26B1D] px-1.5 py-0.5 text-[10px] font-bold leading-none text-white tabular-nums">{n.badge}</span>}{on && <ChevronRight size={14} />}</button>; })}</nav>
         <div className="border-t border-white/10 p-4">
           <div className="mb-3 rounded-lg bg-white/5 p-3"><div className="flex items-center gap-2 text-xs text-white"><span className="live relative h-2 w-2 rounded-full bg-[#22C55E]" />System online</div><p className="mt-1 text-[11px] text-slate-400">{lastSync ? `Synced ${lastSync.toLocaleTimeString('en-IN')}` : 'Syncing…'}</p></div>
           <button onClick={logout} className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition hover:bg-red-500/10 hover:text-red-300"><LogOut size={17} /> Sign out</button>
@@ -723,7 +808,7 @@ export default function DonorDashboard() {
         <header className="sticky top-0 z-20 flex h-[72px] items-center justify-between border-b border-[#D9DFE7] bg-white/90 px-4 backdrop-blur sm:px-7">
           <div className="flex items-center gap-3"><button onClick={() => setMobileMenu(true)} className="rounded-lg p-2 hover:bg-slate-100 lg:hidden"><Menu size={20} /></button><div><p className="text-[11px] text-[#5B6779]">Donor portal</p><h1 className="dh text-xl font-bold">{section}</h1></div></div>
           <div className="flex items-center gap-3">
-            <span className="hidden text-right text-[11px] leading-4 text-[#5B6779] md:block"><b className="dh block text-sm tabular-nums text-[#0E1726]">{now.toLocaleTimeString('en-IN')}</b>{now.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</span>
+            <span className="hidden text-right text-[11px] leading-4 text-[#5B6779] md:block"><b className="dh block text-sm tabular-nums text-[#0E1726]"><LiveClock /></b>{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</span>
             <span className="hidden items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 sm:inline-flex"><ShieldCheck size={13} /> Secure session</span>
             <button
               type="button"
@@ -768,7 +853,7 @@ export default function DonorDashboard() {
                         onClick={() => { setSection('Matches'); setNotificationOpen(false); setNotice({ type: 'info', text: item.title + ': ' + item.message }); }}
                         className="flex w-full gap-3 border-b border-[#EEF1F5] px-4 py-3 text-left transition hover:bg-slate-50"
                       >
-                        <span className={`mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full ${item.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700' : item.status === 'rejected' ? 'bg-rose-50 text-rose-700' : 'bg-amber-50 text-amber-700'}`}>
+                        <span className={`mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full ${item.status === 'confirmed' || item.status === 'completed' ? 'bg-emerald-50 text-emerald-700' : item.status === 'rejected' ? 'bg-rose-50 text-rose-700' : 'bg-amber-50 text-amber-700'}`}>
                           <CheckCircle2 size={16} />
                         </span>
                         <span className="min-w-0 flex-1">
@@ -833,84 +918,154 @@ export default function DonorDashboard() {
 
               <section className="panel p-5">
                 <h3 className="dh text-lg font-bold">Delivery pipeline</h3><p className="text-xs text-[#5B6779]">Where your donations are right now</p>
-                <div className="mt-4 space-y-4">{stages.map(s => { const n = analytics.status[s] || 0; return <div key={s}><div className="mb-1 flex justify-between text-xs"><span className="font-medium">{s}</span><b className="tabular-nums">{n}</b></div><div className="h-2 overflow-hidden rounded-full bg-[#EDF0F4]"><div className="h-full rounded-full transition-all duration-1000" style={{ width: `${(n / total) * 100}%`, background: STATUS_COLORS[s] }} /></div></div>; })}</div>
+                <div className="mt-4 space-y-4">{stages.map(s => { const n = analytics.status[s] || 0; return <div key={s}><div className="mb-1 flex justify-between text-xs"><span className="font-medium">{s === 'Scheduled' ? 'Pickup scheduled' : s}</span><b className="tabular-nums">{n}</b></div><div className="h-2 overflow-hidden rounded-full bg-[#EDF0F4]"><div className="h-full rounded-full transition-all duration-1000" style={{ width: `${(n / total) * 100}%`, background: STATUS_COLORS[s] }} /></div></div>; })}</div>
               </section>
 
               <section className="panel p-5">
                 <div className="flex items-center justify-between"><div><h3 className="dh text-lg font-bold">Recent donations</h3><p className="text-xs text-[#5B6779]">Latest activity</p></div><button onClick={() => setSection('My Donations')} className="text-xs font-semibold text-[#F26B1D]">View all <ArrowUpRight size={13} className="inline" /></button></div>
                 {donations.length === 0 ? <div className="my-6 rounded-lg border border-dashed border-[#D9DFE7] p-8 text-center"><PackagePlus size={24} className="mx-auto text-[#F26B1D]" /><p className="mt-3 text-sm font-semibold">No donations yet</p><button onClick={() => setSection('Donate Items')} className="mt-2 text-xs font-bold text-[#F26B1D]">Make your first donation</button></div>
-                  : <div className="mt-4 space-y-2.5">{donations.slice(0, 4).map((d, i) => <div key={d.id || i} className="flex items-center gap-3 rounded-lg border border-[#E4E9F0] p-3"><span className="h-9 w-1 rounded-full" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} /><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{d.itemName}</p><p className="text-xs text-[#5B6779]">{d.type} · {fmtQty(d.quantity, getUnit(d))}</p></div><span className="rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${STATUS_COLORS[d.status] || '#94A3B8'}1F`, color: STATUS_COLORS[d.status] || '#5B6779' }}>{d.status}</span></div>)}</div>}
+                  : <div className="mt-4 space-y-2.5">{donations.slice(0, 4).map((d, i) => <div key={d.id || i} className="flex items-center gap-3 rounded-lg border border-[#E4E9F0] p-3"><span className="h-9 w-1 rounded-full" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} /><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{d.itemName}</p><p className="text-xs text-[#5B6779]">{d.type} · {fmtQty(d.quantity, getUnit(d))}</p></div><span className="rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${statusColor(d)}1F`, color: statusColor(d) }}>{statusLabel(d)}</span></div>)}</div>}
               </section>
             </div>
           </>}
 
-          {section === 'Donate Items' && <section className="panel w-full max-w-none p-4 sm:p-6 lg:p-8">
-            <h2 className="dh text-2xl font-bold">Donate items</h2><p className="mt-1 text-sm text-[#5B6779]">Choose what you are donating and when we can pick it up.</p>
-            <form onSubmit={submitDonation} className="mt-6 space-y-5">
-              <div><label className="mb-1.5 block text-xs font-semibold">Category of donation</label>
-                <select required value={itemName} onChange={e => { setItemName(e.target.value); setUnit(unitFor(e.target.value)); }} className="field">
-                  <option value="">Select an item (50 available)</option>
-                  {Object.entries(ITEM_GROUPS).map(([g, items]) => <optgroup key={g} label={g}>{items.map(i => <option key={i} value={i}>{i}</option>)}</optgroup>)}
-                  <option value="Others">Others</option>
-                </select></div>
-              {itemName === 'Others' && <div><label className="mb-1.5 block text-xs font-semibold">Item name</label><input value={customItem} onChange={e => setCustomItem(e.target.value)} maxLength={80} placeholder="Type the item you want to donate" className="field" /></div>}
-              <div className="grid gap-4 sm:grid-cols-3">
-                <div><label className="mb-1.5 block text-xs font-semibold">Quantity</label>
-                  <input type="number" min="1" max="10000" value={quantity} onChange={e => setQuantity(e.target.value)} className="field" /></div>
-                <div><label className="mb-1.5 block text-xs font-semibold">Unit</label>
-                  <select value={unit} onChange={e => setUnit(e.target.value)} className="field">{UNITS.map(u => <option key={u} value={u}>{u}</option>)}</select></div>
-                <div><label className="mb-1.5 block text-xs font-semibold">Condition</label>
-                  <select value={condition} onChange={e => setCondition(e.target.value)} className="field"><option>New</option><option>Like new</option><option>Good</option><option>Fair</option></select></div>
-              </div>
-              <div><label className="mb-1.5 block text-xs font-semibold">Pickup address</label><input value={pickupAddress} onChange={e => setPickupAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode (min 5 characters)" className="field" /></div>
-              <div><label className="mb-1.5 block text-xs font-semibold">Preferred pickup date</label><input type="date" min={new Date().toISOString().slice(0, 10)} value={pickupDate} onChange={e => setPickupDate(e.target.value)} className="field" /></div>
-              <button disabled={busy} className="btn flex w-full items-center justify-center gap-2 px-5 py-3.5 text-sm"><PackagePlus size={17} /> {busy ? 'Saving donation…' : 'Submit donation'}</button>
-              <p className="text-[11px] text-[#5B6779]">Items must be clean, safe and not expired. Your donation starts with Pending status.</p>
-            </form>
-          </section>}
-
-          {section === 'AI Item Scanner' && <section className="panel w-full max-w-none overflow-hidden">
-            <div className="grid-bg bg-[#0E1726] px-6 py-8 text-center text-white sm:px-10">
-              <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl border border-white/10 bg-white/5 text-[#F26B1D]"><ScanLine size={27} /></span>
-              <h2 className="dh mt-4 text-2xl font-bold">AI Donation Intelligence</h2>
-              <p className="mx-auto mt-2 max-w-xl text-sm text-slate-300">Identify an item with a photo, capture it live, or describe your donation by voice. AI will prepare the donation details for you.</p>
-              <div className="mt-6 flex flex-wrap justify-center gap-2">
-                {(['upload','camera','speech'] as const).map((mode) => <button key={mode} onClick={() => { setScanMode(mode); if (mode !== 'camera') stopCamera(); if (mode !== 'speech') stopSpeechRecognition(); }} className={`rounded-lg border px-4 py-2.5 text-xs font-semibold capitalize transition ${scanMode === mode ? 'border-[#F26B1D] bg-[#F26B1D] text-white' : 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/10'}`}>{mode === 'upload' ? '1 · Image upload' : mode === 'camera' ? '2 · Live capture' : '3 · Speech assistant'}</button>)}
+          {/* =====================  DONATE ITEMS + AI SCANNER (merged)  ===================== */}
+          {section === 'Donate Items' && <section className="space-y-5">
+            {/* control-room header */}
+            <div className="ind">
+              <div className={`hazard h-2.5 ${scanBusy || speechBusy ? 'moving' : ''}`} style={{ backgroundSize: '48px 100%' }} />
+              <div className="grid-bg flex flex-col gap-5 bg-[#0E1726] p-5 text-white sm:p-7 lg:flex-row lg:items-center lg:justify-between">
+                <div className="flex items-start gap-4">
+                  <span className="grid h-14 w-14 shrink-0 place-items-center rounded-[3px] border-2 border-white/20 bg-[#F26B1D] text-white"><PackagePlus size={28} /></span>
+                  <div className="min-w-0">
+                    <p className="mono ind-tag font-semibold">DONATION INTAKE CONSOLE</p>
+                    <h2 className="dh mt-1 text-2xl font-bold leading-tight sm:text-3xl">Donate items</h2>
+                    <p className="mt-1 max-w-xl text-sm leading-6 text-slate-300">Type the details yourself, or let AI read a photo, a live camera frame or your voice. Every method fills the same manifest.</p>
+                  </div>
+                </div>
+                <div className="w-full shrink-0 rounded-[3px] border border-white/15 bg-black/20 p-3.5 lg:w-72">
+                  <div className="mono flex items-center justify-between text-[11px] tracking-wider text-slate-300"><span className="inline-flex items-center gap-1.5"><Gauge size={13} className="text-[#F26B1D]" />MANIFEST READY</span><b className="text-white">{readyCount}/4</b></div>
+                  <div className="mt-2.5 flex gap-1.5">{manifestChecks.map(c => <span key={c.label} className={`seg ${c.ok ? 'on' : ''}`} title={c.label} />)}</div>
+                  <div className="mono mt-2 flex justify-between text-[10px] text-slate-400">{manifestChecks.map(c => <span key={c.label} className={c.ok ? 'text-[#F9A66E]' : ''}>{c.label}</span>)}</div>
+                </div>
               </div>
             </div>
-            <div className="p-5 sm:p-8">
-              {scanMode === 'upload' && <div className="grid gap-5 md:grid-cols-2">
-                <label className="flex min-h-64 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#D9DFE7] bg-[#F8FAFC] p-8 text-center transition hover:border-[#F26B1D] hover:bg-orange-50/30">
-                  <span className="grid h-14 w-14 place-items-center rounded-xl bg-white text-[#F26B1D] shadow-sm"><Camera size={25}/></span><span className="mt-4 text-sm font-bold">Upload item image</span><span className="mt-2 text-xs leading-5 text-[#5B6779]">Choose a clear JPG, PNG or WebP photo. AI analyzes the item and estimates its quantity.</span>
-                  <input type="file" accept="image/jpeg,image/png,image/webp,image/*" className="sr-only" onChange={onPickImage}/>
-                </label>
-                <div className="rounded-2xl border border-[#D9DFE7] bg-[#F8FAFC] p-4">
-                  {scanPreview ? <img src={scanPreview} alt="Donation scan preview" className="h-64 w-full rounded-xl object-contain bg-slate-100"/> : <div className="grid h-64 place-items-center text-center text-[#5B6779]"><div><ScanLine size={34} className="mx-auto opacity-50"/><p className="mt-3 text-xs">Your selected image preview appears here</p></div></div>}
+
+            <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+              {/* ---------- STATION 01: input method ---------- */}
+              <div className="ind">
+                <div className="ind-head">
+                  <span className="inline-flex items-center gap-2.5"><span className={`led ${stationLed}`} /><span className="mono ind-tag font-semibold">STATION 01</span><b className="dh text-base">Choose input method</b></span>
+                  <span className="mono hidden text-[10px] tracking-wider text-slate-400 sm:inline">{scanBusy ? 'ANALYZING…' : speechBusy ? 'PARSING…' : cameraActive ? 'CAMERA LIVE' : speechActive ? 'LISTENING' : 'STANDBY'}</span>
                 </div>
-              </div>}
-              {scanMode === 'camera' && <div className="mx-auto max-w-2xl">
-                <div className="relative overflow-hidden rounded-2xl bg-[#0E1726]">
-                  <video ref={cameraVideoRef} autoPlay muted playsInline className="aspect-video w-full object-cover"/>
-                  {!cameraActive && <div className="absolute inset-0 grid place-items-center text-center text-white"><div><Camera size={35} className="mx-auto text-[#F26B1D]"/><p className="mt-3 text-sm">Camera is not active</p></div></div>}
-                  {cameraActive && <div className="pointer-events-none absolute inset-5 rounded-xl border border-white/50"><span className="absolute -left-px -top-px h-7 w-7 border-l-2 border-t-2 border-[#F26B1D]"/><span className="absolute -right-px -top-px h-7 w-7 border-r-2 border-t-2 border-[#F26B1D]"/><span className="absolute -bottom-px -left-px h-7 w-7 border-b-2 border-l-2 border-[#F26B1D]"/><span className="absolute -bottom-px -right-px h-7 w-7 border-b-2 border-r-2 border-[#F26B1D]"/></div>}
+                <div className="p-4 sm:p-5">
+                  <div className="grid grid-cols-4 gap-2" role="tablist" aria-label="Input method">
+                    {MODES.map(m => <button key={m.id} type="button" role="tab" aria-selected={scanMode === m.id} onClick={() => changeMode(m.id)} className={`mode-btn ${scanMode === m.id ? 'on' : ''}`}><m.icon size={20} />{m.label}</button>)}
+                  </div>
+
+                  <div className="mt-4">
+                    {scanMode === 'manual' && <div className="plate p-5">
+                      <p className="dh text-lg font-bold">Manual entry</p>
+                      <p className="mt-1 text-xs leading-5 text-[#5B6779]">Fill the manifest on the {`right`} (or below on a small screen). The unit is picked for you as soon as you choose an item.</p>
+                      <div className="mt-4 border-t border-dashed border-[#9AA5B5] pt-4">
+                        <p className="mono text-[10px] font-semibold tracking-[.16em] text-[#5B6779]">FASTER WITH AI</p>
+                        <div className="mt-2.5 space-y-2 text-xs">
+                          {([['upload', ImagePlus, 'Photo', 'Upload a picture. AI names the item and counts it.'], ['camera', Video, 'Camera', 'Point your webcam or phone camera and capture.'], ['speech', Mic, 'Voice', 'Say what you are donating and where to pick it up.']] as const).map(([id, Icon, t, d]) => <button key={id} type="button" onClick={() => changeMode(id)} className="flex w-full items-center gap-3 rounded-[3px] border border-[#D9DFE7] bg-white p-2.5 text-left transition hover:border-[#F26B1D] hover:bg-orange-50/40"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-[3px] bg-[#0E1726] text-[#F26B1D]"><Icon size={16} /></span><span className="min-w-0 flex-1"><b className="block text-[13px]">{t}</b><span className="text-[#5B6779]">{d}</span></span><ChevronRight size={15} className="shrink-0 text-slate-400" /></button>)}
+                        </div>
+                      </div>
+                    </div>}
+
+                    {scanMode === 'upload' && <div className="space-y-3">
+                      <label className="flex min-h-48 cursor-pointer flex-col items-center justify-center rounded-[3px] border-2 border-dashed border-[#9AA5B5] bg-[#F6F8FB] p-6 text-center transition hover:border-[#F26B1D] hover:bg-orange-50/40">
+                        <span className="grid h-12 w-12 place-items-center rounded-[3px] bg-[#0E1726] text-[#F26B1D]"><Camera size={22} /></span>
+                        <span className="mt-3 text-sm font-bold">Upload item photo</span>
+                        <span className="mt-1 text-xs leading-5 text-[#5B6779]">Clear JPG, PNG or WebP. AI identifies the item and estimates the quantity.</span>
+                        <input type="file" accept="image/jpeg,image/png,image/webp,image/*" className="sr-only" onChange={onPickImage} />
+                      </label>
+                      {scanPreview && <img src={scanPreview} alt="Donation scan preview" className="h-52 w-full rounded-[3px] border-2 border-[#0E1726] bg-slate-100 object-contain" />}
+                    </div>}
+
+                    {scanMode === 'camera' && <div>
+                      <div className="relative overflow-hidden rounded-[3px] border-2 border-[#0E1726] bg-[#0E1726]">
+                        <video ref={cameraVideoRef} autoPlay muted playsInline className="aspect-video w-full object-cover" />
+                        {!cameraActive && (scanPreview
+                          ? <img src={scanPreview} alt="Captured frame" className="absolute inset-0 h-full w-full bg-[#0E1726] object-contain" />
+                          : <div className="absolute inset-0 grid place-items-center text-center text-white"><div><Camera size={32} className="mx-auto text-[#F26B1D]" /><p className="mt-2 text-sm">Camera is off</p></div></div>)}
+                        {cameraActive && <div className="pointer-events-none absolute inset-4 border border-white/50"><span className="absolute -left-px -top-px h-6 w-6 border-l-2 border-t-2 border-[#F26B1D]" /><span className="absolute -right-px -top-px h-6 w-6 border-r-2 border-t-2 border-[#F26B1D]" /><span className="absolute -bottom-px -left-px h-6 w-6 border-b-2 border-l-2 border-[#F26B1D]" /><span className="absolute -bottom-px -right-px h-6 w-6 border-b-2 border-r-2 border-[#F26B1D]" /></div>}
+                      </div>
+                      <div className="mt-3 grid grid-cols-3 gap-2">
+                        <button type="button" onClick={() => void startCamera()} disabled={cameraActive} className="rounded-[3px] border-2 border-[#0E1726] bg-white px-2 py-2.5 text-xs font-bold disabled:opacity-40">Start camera</button>
+                        <button type="button" onClick={() => void captureCameraFrame()} disabled={!cameraActive || scanBusy} className="btn !rounded-[3px] px-2 py-2.5 text-xs">Capture</button>
+                        <button type="button" onClick={stopCamera} disabled={!cameraActive} className="rounded-[3px] border-2 border-rose-300 bg-white px-2 py-2.5 text-xs font-bold text-rose-600 disabled:opacity-40">Stop</button>
+                      </div>
+                      <p className="mt-2 text-[11px] text-[#5B6779]">Your browser asks for camera permission. Live capture needs HTTPS or localhost.</p>
+                    </div>}
+
+                    {scanMode === 'speech' && <div className="plate p-4 sm:p-5">
+                      <div className="flex items-start gap-3"><span className={`grid h-11 w-11 shrink-0 place-items-center rounded-[3px] ${speechActive ? 'bg-rose-600 text-white' : 'bg-[#0E1726] text-[#F26B1D]'}`}><Mic size={20} /></span><div><p className="dh text-lg font-bold">Voice assistant</p><p className="mt-0.5 text-xs leading-5 text-[#5B6779]">Say it naturally: “I want to donate five good condition shirts, pickup at 12 Main Street tomorrow.”</p></div></div>
+                      <div className="mt-4 grid grid-cols-2 gap-2"><button type="button" onClick={startSpeechRecognition} disabled={speechActive} className="btn !rounded-[3px] px-3 py-2.5 text-xs disabled:opacity-40">Start speaking</button><button type="button" onClick={stopSpeechRecognition} disabled={!speechActive} className="rounded-[3px] border-2 border-[#0E1726] bg-white px-3 py-2.5 text-xs font-bold disabled:opacity-40">Stop listening</button></div>
+                      <textarea value={speechTranscript} onChange={e => setSpeechTranscript(e.target.value)} rows={4} placeholder="Your transcript appears here. You can edit it…" className="field mt-3 resize-y" />
+                      <button type="button" onClick={() => void processSpeechDonation()} disabled={speechBusy || !speechTranscript.trim()} className="submit-bar mt-3 !py-3 !text-xs">{speechBusy ? 'Understanding donation…' : <><Sparkles size={15} /> Understand & fill manifest</>}</button>
+                      <p className="mt-2 text-[11px] text-[#5B6779]">Speech-to-text runs in your browser. Only the transcript goes to the secure backend.</p>
+                    </div>}
+                  </div>
+
+                  {scanBusy && <div className="mt-4 flex items-center justify-center gap-3 rounded-[3px] border-2 border-[#F26B1D] bg-orange-50 p-3.5 text-sm font-semibold text-[#A9470B]"><span className="h-5 w-5 animate-spin rounded-full border-2 border-orange-200 border-t-[#F26B1D]" />AI is analyzing your item…</div>}
+
+                  {scanResult && <div className="mt-4 rounded-[3px] border-2 border-[#0E1726] bg-white">
+                    <div className="flex items-center justify-between gap-2 bg-[#0F9D8A] px-3 py-1.5 text-white"><span className="mono text-[10px] font-semibold tracking-[.16em]">AI READING</span><span className="mono text-[11px] font-semibold">{Math.round((Number(scanResult.confidence) || 0) * 100)}% CONFIDENCE</span></div>
+                    <div className="p-3.5">
+                      <h3 className="dh text-xl font-bold">{scanResult.itemName === 'Others' ? (scanResult.customName || 'Other item') : scanResult.itemName}</h3>
+                      <p className="mt-0.5 text-xs text-[#5B6779]">{ITEM_TO_CATEGORY[scanResult.itemName] || 'Other'} · {scanResult.condition || 'Good'} · {fmtQty(scanResult.quantity || 1, scanResult.unit || unitFor(scanResult.itemName))}</p>
+                      {scanResult.description && <p className="mt-2 text-xs leading-5 text-[#5B6779]">{scanResult.description}</p>}
+                      <div className="mt-3 flex gap-2">
+                        <button type="button" onClick={reapplyScanToManifest} title="Copies the AI values (item, quantity, unit, condition) back into the manifest form" className="flex flex-1 items-center justify-center gap-1.5 rounded-[3px] border-2 border-[#0E1726] bg-white px-3 py-2 text-xs font-bold hover:bg-slate-50"><RefreshCw size={13} /> Re-apply to manifest</button>
+                        <button type="button" onClick={() => { setScanResult(null); setScanPreview(null); setAiFilled(false); setReapplyMsg(''); }} className="rounded-[3px] border-2 border-[#D9DFE7] px-3 py-2 text-xs font-semibold text-[#5B6779] hover:bg-slate-50">Clear</button>
+                      </div>
+                      {reapplyMsg && <p role="status" className="mt-2 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700"><CheckCircle2 size={13} />{reapplyMsg}</p>}
+                      <p className="mt-2 text-[11px] leading-4 text-[#5B6779]">Edited the manifest by hand? Re-apply puts the original AI values back.</p>
+                    </div>
+                  </div>}
+
+                  <p className="mt-4 border-t border-[#EDF0F4] pt-3 text-[11px] leading-5 text-[#5B6779]">AI output is an estimate. Confirm item, quantity, condition and pickup details before submitting. Items should be clean, safe and not expired.</p>
                 </div>
-                <div className="mt-4 flex flex-wrap justify-center gap-3"><button onClick={() => void startCamera()} disabled={cameraActive} className="rounded-lg border border-[#D9DFE7] px-4 py-2.5 text-xs font-bold disabled:opacity-50">Start webcam</button><button onClick={() => void captureCameraFrame()} disabled={!cameraActive || scanBusy} className="btn px-5 py-2.5 text-xs">Capture & analyze</button><button onClick={stopCamera} disabled={!cameraActive} className="rounded-lg border border-rose-200 px-4 py-2.5 text-xs font-bold text-rose-600 disabled:opacity-50">Stop camera</button></div>
-                <p className="mt-3 text-center text-[11px] text-[#5B6779]">Camera permission is requested by your browser. Live capture requires HTTPS or localhost.</p>
-              </div>}
-              {scanMode === 'speech' && <div className="mx-auto max-w-2xl rounded-2xl border border-[#D9DFE7] bg-[#F8FAFC] p-5 sm:p-7">
-                <div className="text-center"><span className={`mx-auto grid h-16 w-16 place-items-center rounded-full ${speechActive ? 'bg-rose-100 text-rose-600' : 'bg-orange-100 text-[#F26B1D]'}`}><Activity size={28}/></span><h3 className="dh mt-4 text-xl font-bold">Voice donation assistant</h3><p className="mt-2 text-xs leading-5 text-[#5B6779]">Speak naturally, for example: “I want to donate five good condition shirts, pickup at 12 Main Street tomorrow.” Mention item, quantity, condition, pickup address and date when possible.</p></div>
-                <div className="mt-5 flex justify-center gap-3"><button onClick={startSpeechRecognition} disabled={speechActive} className="btn px-5 py-2.5 text-xs disabled:opacity-50">Start speaking</button><button onClick={stopSpeechRecognition} disabled={!speechActive} className="rounded-lg border border-[#D9DFE7] px-5 py-2.5 text-xs font-bold disabled:opacity-50">Stop listening</button></div>
-                <textarea value={speechTranscript} onChange={e => setSpeechTranscript(e.target.value)} rows={4} placeholder="Your speech transcript will appear here. You can also edit it…" className="field mt-5 resize-y"/>
-                <button onClick={() => void processSpeechDonation()} disabled={speechBusy || !speechTranscript.trim()} className="btn mt-3 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm disabled:opacity-50">{speechBusy ? 'Understanding donation…' : 'Understand & fill donation details'}</button>
-                <p className="mt-3 text-[11px] text-[#5B6779]">Speech recognition runs in your browser; the transcript is sent to the secured backend for extracting donation fields.</p>
-              </div>}
-              {scanBusy && <div className="mt-5 flex items-center justify-center gap-3 rounded-xl bg-orange-50 p-4 text-sm font-semibold text-[#A9470B]"><span className="h-5 w-5 animate-spin rounded-full border-2 border-orange-200 border-t-[#F26B1D]"/>AI is analyzing your item…</div>}
-              {scanResult && <div className="mt-6 rounded-2xl border border-[#D9DFE7] bg-white p-5 sm:p-6">
-                <div className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-[11px] font-bold uppercase tracking-wider text-[#0F9D8A]">AI extraction result</p><h3 className="dh mt-1 text-2xl font-bold">{scanResult.itemName === 'Others' ? (scanResult.customName || 'Other item') : scanResult.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{ITEM_TO_CATEGORY[scanResult.itemName] || 'Other'} · {scanResult.condition || 'Good'} · {fmtQty(scanResult.quantity || 1, scanResult.unit || unitFor(scanResult.itemName))}</p></div><span className="rounded-full bg-teal-50 px-3 py-1.5 text-xs font-bold text-teal-700">{Math.round((Number(scanResult.confidence) || 0) * 100)}% confidence</span></div>
-                {scanResult.description && <p className="mt-3 text-sm leading-6 text-[#5B6779]">{scanResult.description}</p>}
-                <button onClick={useScanResult} className="btn mt-5 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm"><PackagePlus size={16}/> Use details in donation form</button>
-              </div>}
-              <div className="mt-6 border-t border-[#EDF0F4] pt-4 text-center text-[11px] leading-5 text-[#5B6779]">AI output is an estimate. Confirm item, quantity, condition and pickup details before submitting. Items should be clean, safe and not expired.</div>
+              </div>
+
+              {/* ---------- STATION 02: manifest ---------- */}
+              <div className={`ind ${manifestFlash ? 'flash' : ''}`} ref={manifestRef}>
+                <div className="ind-head">
+                  <span className="inline-flex items-center gap-2.5"><span className={`led ${readyCount === 4 ? 'on' : ''}`} /><span className="mono ind-tag font-semibold">STATION 02</span><b className="dh text-base">Donation manifest</b></span>
+                  {aiFilled ? <span className="mono inline-flex items-center gap-1.5 rounded-sm bg-[#F26B1D] px-2 py-1 text-[10px] font-semibold tracking-wider text-white"><Sparkles size={11} />AI-FILLED · VERIFY</span> : <span className="mono hidden text-[10px] tracking-wider text-slate-400 sm:inline">{readyCount === 4 ? 'READY TO SUBMIT' : 'AWAITING DATA'}</span>}
+                </div>
+                <form onSubmit={submitDonation} className="space-y-5 p-4 sm:p-6">
+                  <div><label className="mb-1.5 block text-xs font-semibold">Item (50 available)</label>
+                    <select required value={itemName} onChange={e => { setItemName(e.target.value); setUnit(unitFor(e.target.value)); }} className="field">
+                      <option value="">Select an item</option>
+                      {Object.entries(ITEM_GROUPS).map(([g, items]) => <optgroup key={g} label={g}>{items.map(i => <option key={i} value={i}>{i}</option>)}</optgroup>)}
+                      <option value="Others">Others</option>
+                    </select>
+                    {itemName && itemName !== 'Others' && <p className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-[#5B6779]"><span className="h-2 w-2 rounded-sm" style={{ background: CAT_COLORS[ITEM_TO_CATEGORY[itemName]] || '#94A3B8' }} />Category: {ITEM_TO_CATEGORY[itemName]}</p>}
+                  </div>
+                  {itemName === 'Others' && <div><label className="mb-1.5 block text-xs font-semibold">Item name</label><input value={customItem} onChange={e => setCustomItem(e.target.value)} maxLength={80} placeholder="Type the item you want to donate" className="field" /></div>}
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <div><label className="mb-1.5 block text-xs font-semibold">Quantity</label>
+                      <input type="number" min="1" max="10000" value={quantity} onChange={e => setQuantity(e.target.value)} className="field" /></div>
+                    <div><label className="mb-1.5 block text-xs font-semibold">Unit</label>
+                      <select value={unit} onChange={e => setUnit(e.target.value)} className="field">{UNITS.map(u => <option key={u} value={u}>{u}</option>)}</select></div>
+                    <div><label className="mb-1.5 block text-xs font-semibold">Condition</label>
+                      <select value={condition} onChange={e => setCondition(e.target.value)} className="field"><option>New</option><option>Like new</option><option>Good</option><option>Fair</option></select></div>
+                  </div>
+                  <div className="border-t border-dashed border-[#9AA5B5] pt-5">
+                    <p className="mono mb-3 text-[10px] font-semibold tracking-[.16em] text-[#5B6779]">PICKUP DETAILS</p>
+                    <div className="space-y-4">
+                      <div><label className="mb-1.5 block text-xs font-semibold">Pickup address</label><input value={pickupAddress} onChange={e => setPickupAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode (min 5 characters)" className="field" /></div>
+                      <div><label className="mb-1.5 block text-xs font-semibold">Preferred pickup date</label><input type="date" min={new Date().toISOString().slice(0, 10)} value={pickupDate} onChange={e => setPickupDate(e.target.value)} className="field" /></div>
+                    </div>
+                  </div>
+                  <button disabled={busy} className="submit-bar"><PackagePlus size={18} /> {busy ? 'Saving donation…' : 'Submit donation'}</button>
+                  <p className="text-[11px] text-[#5B6779]">Your donation starts with Pending status and is reviewed before pickup.</p>
+                </form>
+              </div>
             </div>
           </section>}
 
@@ -918,8 +1073,60 @@ export default function DonorDashboard() {
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center"><div><h2 className="dh text-xl font-bold">My donations</h2><p className="text-xs text-[#5B6779]">{donations.length} total · refreshes every 30 seconds</p></div>
               <div className="relative"><Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search donations" className="field !pl-9 sm:w-64" /></div></div>
             {visibleDonations.length === 0 ? <div className="py-14 text-center"><History size={30} className="mx-auto text-slate-400" /><p className="mt-3 text-sm font-semibold">No donations to display</p><button onClick={() => setSection('Donate Items')} className="btn mt-4 px-4 py-2.5 text-xs">Donate items</button></div>
-              : <div className="mt-5 overflow-x-auto"><table className="w-full min-w-[720px] text-left text-sm"><thead><tr className="border-b border-[#D9DFE7] text-[11px] text-[#5B6779]"><th className="pb-3 font-semibold">Item</th><th className="pb-3 font-semibold">Category</th><th className="pb-3 font-semibold">Quantity</th><th className="pb-3 font-semibold">Status</th><th className="pb-3 font-semibold">Actions</th></tr></thead>
-                <tbody>{visibleDonations.map((d, i) => <tr key={d.id || i} className="border-b border-[#EDF0F4]"><td className="py-3.5 font-semibold">{d.itemName}</td><td className="py-3.5"><span className="mr-2 inline-block h-2 w-2 rounded-sm" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} />{d.type}</td><td className="py-3.5 tabular-nums">{fmtQty(d.quantity, getUnit(d))}</td><td className="py-3.5"><span className="rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${STATUS_COLORS[d.status] || '#94A3B8'}1F`, color: STATUS_COLORS[d.status] || '#5B6779' }}>{d.status}</span></td><td className="py-3.5">{canModify(d) ? <div className="flex gap-2"><button disabled={busy} onClick={() => openEdit(d)} className="rounded-md border border-[#D9DFE7] px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50">Edit</button><button disabled={busy} onClick={() => void deleteDonation(d)} className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />Delete</button></div> : <span className="text-[11px] text-[#5B6779]" title="Edit/delete sirf Pending donation par hota hai, jiska pickup schedule na bana ho">Locked</span>}</td></tr>)}</tbody></table></div>}
+              : <div className="mt-5 overflow-x-auto"><table className="w-full min-w-[820px] text-left text-sm"><thead><tr className="border-b border-[#D9DFE7] text-[11px] text-[#5B6779]"><th className="pb-3 font-semibold">Item</th><th className="pb-3 font-semibold">Category</th><th className="pb-3 font-semibold">Quantity</th><th className="pb-3 font-semibold">Status</th><th className="pb-3 font-semibold">Actions</th></tr></thead>
+                <tbody>{visibleDonations.map((d, i) => { const photoCount = (d.schedule?.proofs || []).length; return <tr key={d.id || i} className="border-b border-[#EDF0F4]"><td className="py-3.5 font-semibold">{d.itemName}</td><td className="py-3.5"><span className="mr-2 inline-block h-2 w-2 rounded-sm" style={{ background: CAT_COLORS[d.type] || '#94A3B8' }} />{d.type}</td><td className="py-3.5 tabular-nums">{fmtQty(d.quantity, getUnit(d))}</td><td className="py-3.5"><span className="whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold" style={{ background: `${statusColor(d)}1F`, color: statusColor(d) }}>{statusLabel(d)}</span></td><td className="py-3.5"><div className="flex flex-wrap items-center gap-2"><button onClick={() => setDetailId(String(d.id))} className="inline-flex items-center gap-1 rounded-md border border-[#D9DFE7] px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50"><Eye size={13} />View details{photoCount > 0 && <span className="ml-0.5 inline-flex items-center gap-0.5 rounded-full bg-[#F26B1D] px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"><Camera size={9} />{photoCount}</span>}</button>{canModify(d) ? <><button disabled={busy} onClick={() => openEdit(d)} className="rounded-md border border-[#D9DFE7] px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50">Edit</button><button disabled={busy} onClick={() => void deleteDonation(d)} className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />Delete</button></> : <span className="text-[11px] text-[#5B6779]" title="Edit/delete sirf Pending donation par hota hai, jiska pickup schedule na bana ho">Locked</span>}</div></td></tr>; })}</tbody></table></div>}
+
+            {/* ---------- View details: status timeline, pickup info and the proof photos uploaded by the NGO ---------- */}
+            {detailDonation && (() => {
+              const d = detailDonation; const s = d.schedule; const proofs: any[] = s?.proofs || [];
+              const done = isDonationCompleted(d);
+              const scheduled = done || s?.status === 'Confirmed' || d.status === 'Scheduled';
+              const rejected = s?.status === 'Rejected';
+              const steps = [
+                { label: 'Donation submitted', note: fmtDateTime(d.createdAt), ok: true },
+                { label: 'Pickup scheduled', note: scheduled ? `${fmtDate(s?.pickupDate || d.pickupDate)}${s?.pickupTime ? ` at ${fmtTime(s.pickupTime)}` : ''}` : rejected ? 'NGO declined — please schedule a new pickup from Matches' : s ? 'Waiting for the NGO to confirm' : 'Not scheduled yet', ok: scheduled },
+                { label: 'Completed', note: done ? `Received by NGO on ${fmtDateTime(s?.receivedAt)}` : 'Waiting for the NGO to mark it received', ok: done },
+              ];
+              return <div className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm" onClick={() => setDetailId(null)}>
+                <div onClick={e => e.stopPropagation()} className="my-auto w-full max-w-2xl rounded-xl bg-white p-6 shadow-2xl">
+                  <div className="flex items-start justify-between gap-4">
+                    <div><p className="text-xs font-semibold text-[#F26B1D]">Donation details</p><h3 className="dh mt-1 text-xl font-bold">{d.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">{d.type} · {fmtQty(d.quantity, getUnit(d))} · {d.condition || 'Good'}</p></div>
+                    <div className="flex items-center gap-2"><span className="whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-semibold" style={{ background: `${statusColor(d)}1F`, color: statusColor(d) }}>{statusLabel(d)}</span><button type="button" onClick={() => setDetailId(null)} className="rounded-lg p-2 hover:bg-slate-100" aria-label="Close"><X size={18} /></button></div>
+                  </div>
+
+                  <div className="mt-5 rounded-lg border border-[#E4E9F0] bg-[#F6F8FB] p-4">
+                    <p className="text-xs font-semibold text-[#5B6779]">Progress</p>
+                    <ol className="mt-3 space-y-3">{steps.map((st, i) => <li key={st.label} className="flex items-start gap-3">
+                      <span className={`mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-white ${st.ok ? 'bg-[#0F9D8A]' : 'bg-slate-300'}`}>{st.ok ? <CheckCircle2 size={14} /> : <span className="text-[10px] font-bold">{i + 1}</span>}</span>
+                      <span className="min-w-0"><span className={`block text-sm font-semibold ${st.ok ? 'text-[#0E1726]' : 'text-[#5B6779]'}`}>{st.label}</span><span className="block text-xs text-[#5B6779]">{st.note}</span></span>
+                    </li>)}</ol>
+                  </div>
+
+                  <div className="mt-4 grid gap-3 text-xs sm:grid-cols-3">
+                    <div className="sm:col-span-3"><p className="text-[#5B6779]">Pickup location</p><p className="mt-1 flex items-start gap-1.5 font-semibold"><MapPin size={13} className="mt-0.5 shrink-0 text-slate-400" />{s?.pickupAddress || d.pickupAddress || '—'}</p></div>
+                    <div><p className="text-[#5B6779]">Pickup date</p><p className="mt-1 font-semibold">{fmtDate(s?.pickupDate || d.pickupDate)}</p></div>
+                    <div><p className="text-[#5B6779]">Pickup time</p><p className="mt-1 inline-flex items-center gap-1 font-semibold"><Clock size={12} />{fmtTime(s?.pickupTime)}</p></div>
+                    <div><p className="text-[#5B6779]">Condition</p><p className="mt-1 font-semibold">{d.condition || 'Good'}</p></div>
+                  </div>
+                  {s?.note && <p className="mt-3 text-xs text-[#5B6779]">Your note: <span className="font-semibold text-[#0E1726]">{s.note}</span></p>}
+                  {s?.ngoResponseNote && <p className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800"><b>Message from NGO:</b> {s.ngoResponseNote}</p>}
+
+                  <div className="mt-5 border-t border-[#E4E9F0] pt-4">
+                    <p className="flex items-center gap-2 text-sm font-bold"><Camera size={16} className="text-[#F26B1D]" /> Delivery proof photos <span className="text-xs font-medium text-[#5B6779]">({proofs.length})</span></p>
+                    {proofs.length === 0
+                      ? <p className="mt-2 rounded-lg border border-dashed border-[#D9DFE7] p-4 text-center text-xs text-[#5B6779]">{scheduled ? 'The NGO has not uploaded any proof photos yet. They will appear here as soon as the NGO adds them.' : 'Proof photos appear here after the NGO schedules your pickup.'}</p>
+                      : <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">{proofs.map((p: any) => <a key={p.id} href={`${API_BASE}/api/proofs/${encodeURIComponent(p.id)}/image`} target="_blank" rel="noreferrer" className="group relative block overflow-hidden rounded-lg border border-[#E4E9F0] bg-slate-100">
+                        <img src={`${API_BASE}/api/proofs/${encodeURIComponent(p.id)}/image`} alt={`${p.kind} proof`} loading="lazy" className="aspect-square w-full object-cover transition group-hover:opacity-90" crossOrigin="use-credentials" />
+                        <span className="absolute left-1.5 top-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold text-white">{p.kind === 'Pickup' ? 'Pickup photo' : 'Delivery photo'}</span>
+                        <span className="block bg-white px-2 py-1 text-[10px] text-[#5B6779]">{fmtDateTime(p.createdAt)}</span>
+                      </a>)}</div>}
+                  </div>
+
+                  <div className="mt-6 flex justify-end"><button type="button" onClick={() => setDetailId(null)} className="rounded-lg border border-[#D9DFE7] px-4 py-2.5 text-sm font-semibold hover:bg-slate-50">Close</button></div>
+                </div>
+              </div>;
+            })()}
+
             {editTarget && <div className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitEdit} className="my-auto w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
               <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Edit donation</p><h3 className="dh mt-1 text-xl font-bold">{editTarget.itemName}</h3></div><button type="button" onClick={() => setEditTarget(null)} className="rounded-lg p-2 hover:bg-slate-100" aria-label="Close"><X size={18} /></button></div>
               <div className="mt-5 space-y-4">

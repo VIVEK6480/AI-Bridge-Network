@@ -10,7 +10,8 @@ import { pool } from './db.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
-const origin = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
+// FRONTEND_ORIGIN can hold one origin or several separated by commas, e.g. "http://localhost:5173,http://127.0.0.1:5173".
+const origins = (process.env.FRONTEND_ORIGIN || 'http://localhost:5173').split(',').map((o) => o.trim()).filter(Boolean);
 const cookieName = process.env.COOKIE_NAME || 'ai_bridge_session';
 const jwtSecret = process.env.JWT_SECRET || '';
 if (jwtSecret.length < 32) throw new Error('JWT_SECRET must be at least 32 characters. Set a secure value in backend/.env.');
@@ -169,7 +170,8 @@ async function initializeDatabase(): Promise<void> {
   await pool.query(`CREATE INDEX IF NOT EXISTS pickup_schedules_ngo_status_idx ON pickup_schedules(ngo_id, status, updated_at DESC)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS pickup_schedules_donor_idx ON pickup_schedules(donor_id, updated_at DESC)`);
 
-  // Delivery proof: once the NGO confirms a pickup, the donor uploads pickup/delivery photos and the NGO marks it received.
+  // Delivery proof: the NGO uploads pickup/delivery photos when it schedules (confirms) the pickup,
+  // and can add more until it marks the pickup received. The donor sees them in My Donations > View details.
   await pool.query(`ALTER TABLE pickup_schedules ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NULL`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS delivery_proofs (
@@ -185,24 +187,34 @@ async function initializeDatabase(): Promise<void> {
     )
   `);
   await pool.query(`CREATE INDEX IF NOT EXISTS delivery_proofs_schedule_idx ON delivery_proofs(schedule_id, created_at)`);
+  // Extra indexes that speed up the dashboard queries and the live fulfilled-quantity calculation.
+  await pool.query(`CREATE INDEX IF NOT EXISTS pickup_schedules_donation_idx ON pickup_schedules(donation_id, updated_at DESC)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS pickup_schedules_request_idx ON pickup_schedules(request_id, status)`);
   console.log('Pickup schedules and delivery proofs schema ready.');
+}
 
-  // One-time repair: bring every request's stored received_quantity / status in line with the live value,
-  // so donations that were already completed before this fix show up straight away.
-  const all = await pool.query(`SELECT id FROM ngo_requests`);
-  for (const row of all.rows) await syncRequestStatus(pool, row.id);
-  console.log('NGO request fulfilled quantities recalculated.');
+// One-time repair: bring every request's stored received_quantity / status in line with the live value,
+// so donations that were already completed before this fix show up straight away.
+// It runs in the background AFTER the server is listening, so it never delays startup.
+async function repairRequestQuantities(): Promise<void> {
+  try {
+    const all = await pool.query(`SELECT id FROM ngo_requests`);
+    for (const row of all.rows) await syncRequestStatus(pool, row.id);
+    console.log('NGO request fulfilled quantities recalculated.');
+  } catch (error: any) {
+    console.warn('Background quantity repair failed:', error?.message || error);
+  }
 }
 
 app.use(helmet());
 // PUT and DELETE are listed explicitly so browsers allow edit/delete requests from the dashboard origin.
-app.use(cors({ origin, credentials: true, methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] }));
+app.use(cors({ origin: origins, credentials: true, methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] }));
 
 // Small body limit for normal routes. /api/scan carries a base64 image, so it
 // skips this parser and uses its own larger limit (see the route below).
 const smallJson = express.json({ limit: '20kb' });
-// Routes that carry a base64 photo (/api/scan and delivery-proof uploads) use their own larger limit.
-const bigBodyPath = (p: string) => p === '/api/scan' || /^\/api\/donor\/matches\/[^/]+\/proofs$/.test(p);
+// Routes that carry a base64 photo (/api/scan and NGO delivery-proof uploads) use their own larger limit.
+const bigBodyPath = (p: string) => p === '/api/scan' || /^\/api\/ngo\/pickup-requests\/[^/]+\/proofs$/.test(p);
 app.use((req, res, next) => (bigBodyPath(req.path) ? next() : smallJson(req, res, next)));
 app.use(cookieParser());
 
@@ -248,6 +260,25 @@ function setSessionCookie(res: Response, token: string) {
 function clearSessionCookie(res: Response) {
   res.clearCookie(cookieName, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', path: '/' });
 }
+
+// Short-lived cache of the donor/NGO account status. Without it, every single API call runs an extra
+// database query just to re-check approval. A 5 second cache keeps the security check but removes
+// most of those queries. It is cleared immediately whenever an admin approves, rejects, blocks or activates an account.
+type AccountStatus = { is_active: boolean; approval_status: string } | null;
+const ACCOUNT_CACHE_MS = 5000;
+const accountCache = new Map<string, { account: AccountStatus; at: number }>();
+function clearAccountCache() { accountCache.clear(); }
+async function getAccountStatus(id: string, role: string): Promise<AccountStatus> {
+  const key = `${id}:${role}`;
+  const hit = accountCache.get(key);
+  if (hit && Date.now() - hit.at < ACCOUNT_CACHE_MS) return hit.account;
+  const accountResult = await pool.query('SELECT is_active, approval_status FROM users WHERE id = $1 AND role = $2', [id, role]);
+  const account: AccountStatus = accountResult.rows[0] || null;
+  accountCache.set(key, { account, at: Date.now() });
+  if (accountCache.size > 5000) accountCache.clear();
+  return account;
+}
+
 async function authenticate(req: AuthedRequest, res: Response, next: NextFunction) {
   const token = req.cookies?.[cookieName];
   if (!token) return res.status(401).json({ message: 'Please sign in to continue.' });
@@ -258,14 +289,10 @@ async function authenticate(req: AuthedRequest, res: Response, next: NextFunctio
       return res.status(401).json({ message: 'Invalid session. Please sign in again.' });
     }
 
-    // Re-check current database status on every authenticated request. This prevents
+    // Re-check current database status (cached for a few seconds). This prevents
     // an old session from continuing to work after a donor/NGO is rejected or pending.
     if (payload.role === 'donor' || payload.role === 'ngo') {
-      const accountResult = await pool.query(
-        'SELECT is_active, approval_status FROM users WHERE id = $1 AND role = $2',
-        [payload.sub, payload.role]
-      );
-      const account = accountResult.rows[0];
+      const account = await getAccountStatus(payload.sub, String(payload.role));
       if (!account || !account.is_active || account.approval_status !== 'approved') {
         clearSessionCookie(res);
         const status = account?.approval_status || 'rejected';
@@ -381,14 +408,15 @@ const donationSchema = z.object({
 });
 
 // Each donation also carries its latest pickup schedule (if any), including the NGO's
-// confirm/reject answer, so the donor's Matches page can show the outcome.
+// confirm/reject answer, the received time and the delivery proof photos uploaded by the NGO,
+// so the donor's My Donations > View details can show the outcome.
 // pledgedRequestId is set when the donation was pledged directly to an NGO request.
 app.get('/api/donations', authenticate, requireRole('donor'), async (req: AuthedRequest, res, next) => {
   try {
     const result = await pool.query(
       `SELECT d.id, d.item_name AS "itemName", d.category AS type, d.quantity, d.unit, d.item_condition AS condition,
               d.pickup_address AS "pickupAddress", TO_CHAR(d.pickup_date, 'YYYY-MM-DD') AS "pickupDate",
-              d.status, d.created_at AS "createdAt",
+              d.status, d.created_at AS "createdAt", d.updated_at AS "updatedAt",
               nrd.request_id AS "pledgedRequestId",
               CASE WHEN ps.id IS NULL THEN NULL ELSE json_build_object(
                 'id', ps.id,
@@ -1082,7 +1110,7 @@ app.delete('/api/ngo/requests/:id', authenticate, requireRole('ngo'), async (req
 //  (b) open donor donations (Pending/Approved/Scheduled) whose category matches an active request of this NGO
 //      and that are not already pledged to a different request.
 // Each row also carries the donor's pickup schedule for this NGO (if one was sent) so the NGO can
-// confirm or reject it, and the delivery proof photos the donor uploaded. No donor contact details are shared with the NGO.
+// confirm or reject it, and the delivery proof photos the NGO uploaded. No donor contact details are shared with the NGO.
 // requestId is the NGO request the donation belongs to (pledged request or the request of its pickup schedule).
 app.get('/api/ngo/matched-donations', authenticate, requireRole('ngo'), async (req: AuthedRequest, res, next) => {
   try {
@@ -1167,6 +1195,7 @@ app.get('/api/ngo/pickup-requests', authenticate, requireRole('ngo'), async (req
 // PATCH /api/ngo/pickup-requests/:id/respond  { action: 'confirm' | 'reject', note? }
 // Confirm: schedule -> Confirmed and the donation -> Scheduled with the agreed pickup address/date.
 //          The donated quantity now counts towards the request (fulfilled / remaining).
+//          (The NGO may upload delivery proof photos right after, see the proofs routes below.)
 // Reject:  schedule -> Rejected; the donor sees the answer on the Matches page and can schedule again.
 const pickupResponseSchema = z.object({
   action: z.enum(['confirm', 'reject']),
@@ -1211,7 +1240,7 @@ app.patch('/api/ngo/pickup-requests/:id/respond', authenticate, requireRole('ngo
     await syncRequestStatus(client, schedule.request_id);
     await client.query('COMMIT');
     return res.json({
-      message: action === 'confirm' ? 'Pickup confirmed. The donor has been notified.' : 'Pickup rejected. The donor has been notified and can schedule a new time.',
+      message: action === 'confirm' ? 'Pickup confirmed and marked as scheduled. The donor has been notified.' : 'Pickup rejected. The donor has been notified and can schedule a new time.',
       pickup: updated.rows[0],
     });
   } catch (error) {
@@ -1221,20 +1250,22 @@ app.patch('/api/ngo/pickup-requests/:id/respond', authenticate, requireRole('ngo
 });
 
 // ---------------------------------------------------------------------------
-// Delivery proof
-//  - Donor uploads pickup / delivery photos for a CONFIRMED pickup:  POST /api/donor/matches/:scheduleId/proofs
+// Delivery proof (uploaded by the NGO)
+//  - NGO uploads pickup / delivery photos for a CONFIRMED pickup:  POST /api/ngo/pickup-requests/:id/proofs
 //    { kind: 'Pickup' | 'Delivered', image: "data:image/jpeg;base64,..." }   (max 6 photos, 3 MB each)
-//  - Donor can remove a photo until the NGO marks the pickup received:  DELETE /api/donor/proofs/:id
-//  - The donor and the NGO involved can view a photo:                   GET /api/proofs/:id/image
-//  - NGO marks the pickup as received (donation -> Completed):          PATCH /api/ngo/pickup-requests/:id/received
+//    It is used right after the NGO confirms (schedules) a pickup, and can be repeated until the pickup is marked received.
+//  - NGO can remove a photo until the pickup is marked received:    DELETE /api/ngo/proofs/:id
+//  - The donor and the NGO involved can view a photo:               GET /api/proofs/:id/image
+//    (the donor sees the photos in My Donations > View details, from the "proofs" list of /api/donations)
+//  - NGO marks the pickup as received (donation -> Completed):      PATCH /api/ngo/pickup-requests/:id/received
 // ---------------------------------------------------------------------------
 const proofSchema = z.object({ kind: z.enum(['Pickup', 'Delivered']), image: z.string().min(40) });
 const MAX_PROOFS_PER_PICKUP = 6;
 const MAX_PROOF_BYTES = 3 * 1024 * 1024;
 
-app.post('/api/donor/matches/:scheduleId/proofs', authenticate, requireRole('donor'), express.json({ limit: '6mb' }), async (req: AuthedRequest, res, next) => {
+app.post('/api/ngo/pickup-requests/:id/proofs', authenticate, requireRole('ngo'), express.json({ limit: '6mb' }), async (req: AuthedRequest, res, next) => {
   try {
-    if (!uuidSchema.safeParse(req.params.scheduleId).success) return res.status(404).json({ message: 'Pickup not found.' });
+    if (!uuidSchema.safeParse(req.params.id).success) return res.status(404).json({ message: 'Pickup request not found.' });
     const parsed = proofSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: 'Choose a photo and say whether it is a pickup or delivery photo.' });
     const match = parsed.data.image.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
@@ -1243,37 +1274,37 @@ app.post('/api/donor/matches/:scheduleId/proofs', authenticate, requireRole('don
     if (!buffer.length || buffer.length > MAX_PROOF_BYTES) return res.status(413).json({ message: 'The photo is too large. Please use a photo under 3 MB.' });
 
     const found = await pool.query(
-      `SELECT s.id, s.donation_id, s.ngo_id, s.status, s.received_at,
+      `SELECT s.id, s.donation_id, s.donor_id, s.status, s.received_at,
               (SELECT COUNT(*) FROM delivery_proofs p WHERE p.schedule_id = s.id) AS proof_count
-       FROM pickup_schedules s WHERE s.id = $1 AND s.donor_id = $2`,
-      [req.params.scheduleId, req.auth!.id]
+       FROM pickup_schedules s WHERE s.id = $1 AND s.ngo_id = $2`,
+      [req.params.id, req.auth!.id]
     );
     const schedule = found.rows[0];
-    if (!schedule) return res.status(404).json({ message: 'Pickup not found.' });
-    if (schedule.status !== 'Confirmed') return res.status(409).json({ message: 'You can upload proof after the NGO confirms the pickup.' });
-    if (schedule.received_at) return res.status(409).json({ message: 'The NGO already marked this pickup as received.' });
+    if (!schedule) return res.status(404).json({ message: 'Pickup request not found.' });
+    if (schedule.status !== 'Confirmed') return res.status(409).json({ message: 'Confirm the pickup before uploading proof photos.' });
+    if (schedule.received_at) return res.status(409).json({ message: 'This pickup was already marked as received, so photos can no longer be added.' });
     if (Number(schedule.proof_count) >= MAX_PROOFS_PER_PICKUP) return res.status(409).json({ message: `You can upload up to ${MAX_PROOFS_PER_PICKUP} photos for one pickup.` });
 
     const saved = await pool.query(
       `INSERT INTO delivery_proofs (schedule_id, donation_id, donor_id, ngo_id, kind, mime, image)
        VALUES ($1,$2,$3,$4,$5,$6,$7)
        RETURNING id, kind, created_at AS "createdAt"`,
-      [schedule.id, schedule.donation_id, req.auth!.id, schedule.ngo_id, parsed.data.kind, match[1], buffer]
+      [schedule.id, schedule.donation_id, schedule.donor_id, req.auth!.id, parsed.data.kind, match[1], buffer]
     );
-    return res.status(201).json({ message: 'Photo uploaded. The NGO can now see it.', proof: saved.rows[0] });
+    return res.status(201).json({ message: 'Photo uploaded. The donor can see it in My Donations.', proof: saved.rows[0] });
   } catch (error) { next(error); }
 });
 
-app.delete('/api/donor/proofs/:id', authenticate, requireRole('donor'), async (req: AuthedRequest, res, next) => {
+app.delete('/api/ngo/proofs/:id', authenticate, requireRole('ngo'), async (req: AuthedRequest, res, next) => {
   try {
     if (!uuidSchema.safeParse(req.params.id).success) return res.status(404).json({ message: 'Photo not found.' });
     const result = await pool.query(
       `DELETE FROM delivery_proofs p USING pickup_schedules s
-       WHERE p.id = $1 AND p.donor_id = $2 AND s.id = p.schedule_id AND s.received_at IS NULL
+       WHERE p.id = $1 AND p.ngo_id = $2 AND s.id = p.schedule_id AND s.received_at IS NULL
        RETURNING p.id`,
       [req.params.id, req.auth!.id]
     );
-    if (!result.rowCount) return res.status(404).json({ message: 'Photo not found, or the NGO already marked this pickup as received.' });
+    if (!result.rowCount) return res.status(404).json({ message: 'Photo not found, or this pickup was already marked as received.' });
     return res.json({ message: 'Photo removed.' });
   } catch (error) { next(error); }
 });
@@ -1368,6 +1399,7 @@ app.patch('/api/admin/accounts/:id/active', authenticate, requireRole('admin'), 
       return res.status(404).json({ message: 'Donor or NGO account not found.' });
     }
 
+    clearAccountCache(); // a blocked/activated account must take effect immediately
     const account = result.rows[0];
     return res.json({
       message: `${account.role === 'ngo' ? 'NGO' : 'Donor'} account ${account.is_active ? 'activated' : 'blocked'} successfully.`,
@@ -1396,6 +1428,7 @@ app.patch('/api/admin/accounts/:id/approval', authenticate, requireRole('admin')
       return res.status(404).json({ message: 'Pending donor or NGO registration not found.' });
     }
 
+    clearAccountCache();
     const account = result.rows[0];
     const action = parsed.data.status === 'approved' ? 'approved' : 'rejected';
     return res.json({
@@ -1428,6 +1461,7 @@ app.patch('/api/admin/donors/:id/approval', authenticate, requireRole('admin'), 
       [parsed.data.status, req.params.id]
     );
     if (!result.rowCount) return res.status(404).json({ message: 'Pending donor account not found.' });
+    clearAccountCache();
     return res.json({ message: parsed.data.status === 'approved' ? 'Donor account approved. The donor can now log in.' : 'Donor account rejected.', donor: result.rows[0] });
   } catch (error) { next(error); }
 });
@@ -1449,9 +1483,13 @@ app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 // Do not start listening until required schema setup succeeds.
+// app.listen(port) with no host listens on both IPv4 and IPv6, so http://localhost:4000 works everywhere.
 initializeDatabase()
   .then(() => {
-    app.listen(port, () => console.log(`AI-Bridge auth API listening on http://localhost:${port}`));
+    app.listen(port, () => {
+      console.log(`AI-Bridge auth API listening on http://localhost:${port}`);
+      void repairRequestQuantities();
+    });
   })
   .catch((error) => {
     console.error('Database initialization failed. API server was not started:', error?.message || error);

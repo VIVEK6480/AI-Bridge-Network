@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+﻿import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 
 import ReactDOM from 'react-dom/client';
 
@@ -10,11 +10,10 @@ import {
 
 } from 'lucide-react';
 
-import DonorDashboard from './src/DonorDashboard';
-
-import AdminDashboard from './src/AdminDashboard';
-
-import NGODashboard from './src/NGODashboard';
+// Lazy-loaded: each dashboard is downloaded only when that role logs in.
+const DonorDashboard = lazy(() => import('./src/DonorDashboard'));
+const AdminDashboard = lazy(() => import('./src/AdminDashboard'));
+const NGODashboard = lazy(() => import('./src/NGODashboard'));
 
 
 
@@ -28,6 +27,7 @@ type Notice = { kind: 'success' | 'error' | 'info'; text: string };
 
 
 
+// Keep this on "localhost" (same site as the page at localhost:5173) so the session cookie is sent.
 const API_BASE = (((import.meta as any).env?.VITE_API_BASE_URL as string | undefined) || 'http://localhost:4000').replace(/\/+$/, '');
 
 
@@ -77,24 +77,25 @@ const PASSWORD_POLICY = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,72
 
 
 /*
+  NOTE: The Google Fonts @import was removed from this CSS string because it blocks rendering.
+  Add these lines to the <head> of index.html instead:
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 
   FIT-TO-SCREEN SYSTEM
 
   1. html font-size scales smoothly with the viewport, so every rem-based size (text, padding, icons,
-
      cards) grows and shrinks together instead of squeezing.
 
   2. .shell is one centered container with equal gutters on both sides. Header, content and footer all
-
      use it, so everything lines up on the same left and right edges at any window size or zoom level.
 
   3. Layout switches (1 column <-> 2 columns) happen only at fixed breakpoints, never mid-squeeze.
-
 */
 
 const CSS = `
-
-@import url('https://fonts.googleapis.com/css2?family=Barlow:wght@500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
 
 html{font-size:clamp(14px,.4vw + 10px,19px)}
 
@@ -208,6 +209,19 @@ font-family:'IBM Plex Sans',system-ui,sans-serif;background:var(--canvas);color:
 
 
 
+// Clock lives in its own component, so ticking every second re-renders only this tiny piece,
+// not the whole page (forms, cards, hero).
+function Clock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  return <>{now.toLocaleTimeString('en-IN')}</>;
+}
+
+
+
 type FieldProps = { label: string; value: string; onChange: (v: string) => void; placeholder: string; icon: React.ElementType; type?: string; autoComplete?: string; required?: boolean; minLength?: number; id: string };
 
 function Field({ label, value, onChange, placeholder, icon: Icon, type = 'text', autoComplete, required = true, minLength, id }: FieldProps) {
@@ -261,15 +275,12 @@ export default function AuthPortal() {
   const [loading, setLoading] = useState(false);
 
   const [authenticatedRole, setAuthenticatedRole] = useState<PortalRole | null>(null);
-  const [checkingSession, setCheckingSession] = useState(true);
 
-  const [now, setNow] = useState(new Date());
+  const [checkingSession, setCheckingSession] = useState(true);
 
   const [health, setHealth] = useState<'checking' | 'online' | 'offline'>('checking');
 
 
-
-  useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
 
   // Restore the authenticated portal from the existing session cookie after a page refresh.
   useEffect(() => {
@@ -280,7 +291,7 @@ export default function AuthPortal() {
         const response = await fetch(`${API_BASE}/api/auth/me`, {
           method: 'GET',
           credentials: 'include',
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(3000), // was 10000
         });
 
         if (!response.ok) {
@@ -315,7 +326,7 @@ export default function AuthPortal() {
 
     const check = async () => {
 
-      try { const r = await fetch(`${API_BASE}/api/health`, { signal: AbortSignal.timeout(5000) }); if (alive) setHealth(r.ok ? 'online' : 'offline'); }
+      try { const r = await fetch(`${API_BASE}/api/health`, { signal: AbortSignal.timeout(2000) }); if (alive) setHealth(r.ok ? 'online' : 'offline'); } // was 5000
 
       catch { if (alive) setHealth('offline'); }
 
@@ -459,15 +470,19 @@ export default function AuthPortal() {
 
   if (checkingSession) return <div className="ap grid min-h-screen place-items-center"><div className="text-sm text-slate-600">Checking session…</div></div>;
 
-  if (authenticatedRole === 'donor') return <DonorDashboard />;
+  const dashboardFallback = <div className="ap grid min-h-screen place-items-center"><div className="text-sm text-slate-600">Loading dashboard…</div></div>;
 
-  if (authenticatedRole === 'admin') return <AdminDashboard />;
+  if (authenticatedRole === 'donor') return <Suspense fallback={dashboardFallback}><DonorDashboard /></Suspense>;
 
-  if (authenticatedRole === 'ngo') return <NGODashboard />;
+  if (authenticatedRole === 'admin') return <Suspense fallback={dashboardFallback}><AdminDashboard /></Suspense>;
+
+  if (authenticatedRole === 'ngo') return <Suspense fallback={dashboardFallback}><NGODashboard /></Suspense>;
 
 
 
   const healthUi = health === 'online' ? { c: '#22C55E', t: 'All systems online' } : health === 'offline' ? { c: '#E11D48', t: 'Server unreachable' } : { c: '#F59E0B', t: 'Checking server…' };
+
+  const todayLabel = new Date().toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
 
 
 
@@ -495,7 +510,7 @@ export default function AuthPortal() {
 
           <span className="vr hide-md" />
 
-          <span className="hide-md text-right text-[11px] leading-4 text-[#5B6779]"><b className="dh block text-sm tabular-nums text-[#0E1726]">{now.toLocaleTimeString('en-IN')}</b>{now.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</span>
+          <span className="hide-md text-right text-[11px] leading-4 text-[#5B6779]"><b className="dh block text-sm tabular-nums text-[#0E1726]"><Clock /></b>{todayLabel}</span>
 
           {role && <button onClick={goHome} className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#D9DFE7] bg-white px-3 py-2 text-xs font-semibold hover:bg-slate-50"><ArrowLeft size={14} /> <span>All portals</span></button>}
 
@@ -535,7 +550,7 @@ export default function AuthPortal() {
 
                 <div className="scan-y" />
 
-                <div className="flex items-center justify-between text-xs text-slate-300"><span className="inline-flex items-center gap-2"><Activity size={14} className="text-[#22C55E]" />Live platform</span><span className="tabular-nums">{now.toLocaleTimeString('en-IN')}</span></div>
+                <div className="flex items-center justify-between text-xs text-slate-300"><span className="inline-flex items-center gap-2"><Activity size={14} className="text-[#22C55E]" />Live platform</span><span className="tabular-nums"><Clock /></span></div>
 
                 <div className="mt-4 space-y-3">{[['Auth service', healthUi.t, healthUi.c], ['AI item scanner', 'Ready', '#22C55E'], ['Donation matching', 'Running', '#22C55E']].map(([n, s, c]) => <div key={n} className="flex items-center justify-between gap-3 rounded-lg bg-white/5 px-3 py-2.5 text-xs"><span>{n}</span><span className="inline-flex items-center gap-2 whitespace-nowrap" style={{ color: c }}><span className="live relative h-1.5 w-1.5 rounded-full" style={{ background: c, color: c }} />{s}</span></div>)}</div>
 
