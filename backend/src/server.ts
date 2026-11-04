@@ -595,16 +595,18 @@ const SCAN_ITEMS = [
   'School Bags', 'Stationery Kits', 'Pens and Pencils', 'Water Bottles', 'Utensils', 'Cookware', 'Furniture', 'Chairs', 'Tables', 'First Aid Kits',
 ];
 const SCAN_CONDITIONS = ['New', 'Like new', 'Good', 'Fair'];
-const SCAN_SYSTEM = `You identify the main item in a photo for a charity donation platform.
-Reply with ONLY a JSON object, no markdown, with these keys:
-"itemName": exactly one of ${JSON.stringify(SCAN_ITEMS)}, or "Others" if none fits,
-"customName": short name of the item when itemName is "Others", otherwise "",
-"condition": one of ${JSON.stringify(SCAN_CONDITIONS)},
-"quantity": whole number, how many separate units of this item are visible (count each book, shirt, pair, bottle...). Minimum 1. Count carefully and do not guess high,
-"unit": one of ${JSON.stringify(UNITS)}, the natural unit for this item (kg for loose grain, flour, sugar, dry fruits; litre for oil; pairs for shoes; otherwise pcs),
-"confidence": a number from 0 to 1,
-"description": one short sentence describing what you see.
-If the photo has no donatable item, use "Others", confidence below 0.3, and explain in description.`;
+const SCAN_SYSTEM = `You are a strict visual classifier for a charity donation intake scanner.
+The only valid target classes are these exact supported donation items: ${JSON.stringify(SCAN_ITEMS)}.
+Inspect the image itself. Only identify an item that is visibly present and clearly matches one supported class. Do not infer from background, labels, context, or imagined contents. If the image is unrelated, blank, blurry, obstructed, contains no clearly identifiable supported donated item, or the item is not in the supported list, set itemName to "Others", confidence to 0, quantity to 0, customName to "", and description to a short reason. Do NOT force a nearest class.
+Return ONLY valid JSON with keys:
+"itemName": exact supported class or "Others",
+"customName": always "",
+"condition": one of ${JSON.stringify(SCAN_CONDITIONS)} (use "Good" only if a supported item is clearly identified),
+"quantity": count only distinct visible units of the identified supported item; use 0 when unknown or invalid; do not estimate unseen items,
+"unit": one of ${JSON.stringify(UNITS)} (natural unit),
+"confidence": calibrated number 0-1 for correct supported-class identification,
+"description": concise visual summary.
+For ambiguous class or low confidence, use Others and confidence below 0.55. Never claim accuracy is certain.`;
 
 // Simple per-donor limit (10 scans per minute) to protect API cost.
 const scanHits = new Map<string, number[]>();
@@ -649,7 +651,7 @@ app.post('/api/scan', authenticate, requireRole('donor'), express.json({ limit: 
             method: 'POST',
             headers: { 'content-type': 'application/json', 'x-goog-api-key': geminiKey },
             body: requestBody,
-            signal: AbortSignal.timeout(25000), // never hang: give up after 25s
+            signal: AbortSignal.timeout(18000), // keep scanner responsive
           });
           aiData = await aiResponse.json().catch(() => ({}));
           console.log(`Gemini ${model} answered ${aiResponse.status} in ${Date.now() - startedAt} ms`);
@@ -660,7 +662,7 @@ app.post('/api/scan', authenticate, requireRole('donor'), express.json({ limit: 
         }
         if (aiResponse.ok || !retryable.includes(aiResponse.status)) break;
         console.warn(`Gemini ${aiResponse.status} on ${model} (attempt ${attempt + 1}/3), retrying...`);
-        await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
       }
       if (aiResponse.ok || !retryable.includes(aiResponse.status)) break;
     }
@@ -676,15 +678,23 @@ app.post('/api/scan', authenticate, requireRole('donor'), express.json({ limit: 
     catch { return res.status(502).json({ message: 'The AI returned an unreadable answer. Please try another photo.' }); }
 
     const itemName = SCAN_ITEMS.includes(parsed.itemName) ? parsed.itemName : 'Others';
+    const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0));
+    if (itemName === 'Others' || confidence < 0.55 || Number(parsed.quantity) < 1) {
+      return res.status(422).json({
+        message: 'No supported donated item could be identified in this image. Please upload or capture a clear photo showing a listed donation item.',
+        code: 'DONATION_ITEM_NOT_DETECTED',
+      });
+    }
     return res.json({
       result: {
+        valid: true,
         itemName,
         customName: itemName === 'Others' ? String(parsed.customName || parsed.itemName || '').slice(0, 80) : '',
         condition: SCAN_CONDITIONS.includes(parsed.condition) ? parsed.condition : 'Good',
         quantity: Math.max(1, Math.min(10000, Math.round(Number(parsed.quantity) || 1))),
         // Empty when the AI gave no valid unit; the dashboard then picks the usual unit for the item.
         unit: (UNITS as readonly string[]).includes(parsed.unit) ? parsed.unit : '',
-        confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0)),
+        confidence,
         description: String(parsed.description || '').slice(0, 240),
       },
     });
@@ -701,7 +711,9 @@ const speechDonationSchema = z.object({
   transcript: z.string().trim().min(4).max(1200),
 });
 
-const SPEECH_SCAN_SYSTEM = `Extract donation details from the donor's spoken transcript.
+const SPEECH_SCAN_SYSTEM = `Extract donation details only when the transcript explicitly describes donating a supported item.
+Supported item names are exactly: ${JSON.stringify(SCAN_ITEMS)}.
+Do not invent an item, quantity, address, date, condition, or category. If this is not a donation or the item is unsupported/unclear, return itemName "Others", customName "", category "Other", quantity 0, confidence 0, and a short explanation in description.
 Return ONLY valid JSON with keys:
 itemName: exactly one of ${JSON.stringify(SCAN_ITEMS)}, or "Others" if not listed.
 customName: short name if itemName is Others, otherwise empty string.
@@ -713,7 +725,7 @@ pickupAddress: explicit pickup address from transcript, otherwise empty string.
 pickupDate: date in YYYY-MM-DD only when an unambiguous calendar date is stated; otherwise empty string. Resolve "today" and "tomorrow" relative to current date ${new Date().toISOString().slice(0,10)}.
 confidence: number 0-1.
 description: short summary.
-Never invent an address or date. Use quantity 1 if quantity is unclear.`;
+Never invent an address or date. If item is clearly named but quantity is not spoken, use 1. Confidence must be calibrated; use below 0.55 if the supported item is uncertain.`;
 
 app.post('/api/scan/speech', authenticate, requireRole('donor'), async (req: AuthedRequest, res, next) => {
   try {
@@ -736,7 +748,7 @@ app.post('/api/scan/speech', authenticate, requireRole('donor'), async (req: Aut
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-goog-api-key': geminiKey },
           body: prompt,
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(18000),
         });
         aiData = await aiResponse.json().catch(() => ({}));
       } catch {
@@ -757,6 +769,13 @@ app.post('/api/scan/speech', authenticate, requireRole('donor'), async (req: Aut
     catch { return res.status(502).json({ message: 'The AI returned an unreadable result. Please edit the transcript and retry.' }); }
 
     const itemName = SCAN_ITEMS.includes(extracted.itemName) ? extracted.itemName : 'Others';
+    const confidence = Math.max(0, Math.min(1, Number(extracted.confidence) || 0));
+    if (itemName === 'Others' || confidence < 0.55 || Number(extracted.quantity) < 1) {
+      return res.status(422).json({
+        message: 'I could not identify a supported donation item from the voice input. Please clearly say the item name and quantity, then try again.',
+        code: 'DONATION_ITEM_NOT_DETECTED',
+      });
+    }
     const category = ['Clothing', 'Food', 'Books', 'Electronics', 'Other'].includes(extracted.category)
       ? extracted.category
       : (itemName === 'Others' ? 'Other' : (SCAN_ITEMS.indexOf(itemName) < 10 ? 'Clothing' : SCAN_ITEMS.indexOf(itemName) < 20 ? 'Food' : SCAN_ITEMS.indexOf(itemName) < 30 ? 'Books' : SCAN_ITEMS.indexOf(itemName) < 40 ? 'Electronics' : 'Other'));
@@ -770,7 +789,7 @@ app.post('/api/scan/speech', authenticate, requireRole('donor'), async (req: Aut
       condition: SCAN_CONDITIONS.includes(extracted.condition) ? extracted.condition : 'Good',
       pickupAddress: String(extracted.pickupAddress || '').slice(0, 300),
       pickupDate,
-      confidence: Math.max(0, Math.min(1, Number(extracted.confidence) || 0)),
+      confidence,
       description: String(extracted.description || '').slice(0, 240),
     }});
   } catch (error) { next(error); }

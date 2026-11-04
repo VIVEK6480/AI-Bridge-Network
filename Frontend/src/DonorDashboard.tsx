@@ -519,14 +519,25 @@ export default function DonorDashboard() {
 
   // Every AI method (photo, live camera, voice) ends here: fill the form on this same page.
   function handleScanOutcome(result: any, source: 'photo' | 'camera' | 'voice') {
+    if (!result || result.valid === false || result.itemName === 'Others' || Number(result.confidence ?? 0) < 0.58) {
+      setScanResult(null);
+      setAiFilled(false);
+      setNotice({
+        type: 'error',
+        text: source === 'voice'
+          ? 'I could not identify a supported donated item from your voice. Please clearly say the item name and quantity, then try again.'
+          : 'No supported donated item was identified. Please upload/capture a clear image of the donated item (clothing, food, books, electronics or listed supplies).',
+      });
+      return;
+    }
     setScanResult(result);
     applyScanResultToDonation(result);
     setAiFilled(true);
     setNotice({
       type: 'success',
       text: source === 'voice'
-        ? 'Voice details understood and filled into the manifest. Review them and add any missing pickup details.'
-        : 'AI read your item and filled the manifest. The quantity is an estimate, so please check it, then add the pickup address and date.',
+        ? `Voice details recognized: ${result.itemName}, quantity ${result.quantity} ${result.unit || unitFor(result.itemName)}. Please review the manifest and complete pickup details.`
+        : `${source === 'camera' ? 'Live capture' : 'Uploaded image'} recognized: ${result.itemName}, quantity ${result.quantity} ${result.unit || unitFor(result.itemName)}. Please verify the count and complete pickup details.`,
     });
     window.setTimeout(() => { if (window.innerWidth < 1280) manifestRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 80);
   }
