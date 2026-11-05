@@ -21,6 +21,8 @@ const geminiKey = process.env.GEMINI_API_KEY || '';
 // gemini-3.5-flash-lite is fast and made for classification/extraction. gemini-3.6-flash is the backup.
 const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const geminiFallbackModel = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.6-flash';
+// Time allowed for ONE Gemini request attempt (milliseconds).
+const geminiTimeoutMs = Number(process.env.GEMINI_TIMEOUT_MS || 25000);
 
 type Role = 'donor' | 'ngo' | 'admin';
 type SessionUser = { id: string; email: string; role: Role; displayName: string };
@@ -583,6 +585,47 @@ app.delete('/api/donations/:id', authenticate, requireRole('donor'), async (req:
 });
 
 // ---------------------------------------------------------------------------
+// Gemini helper shared by the image scanner and the voice extractor.
+// - Tries GEMINI_MODEL first, then GEMINI_FALLBACK_MODEL.
+// - 429 / 500 / 503: retried on the same model with a short backoff (2 attempts per model).
+// - Timeout (504) or 404 (unknown model): moves straight on to the fallback model, because
+//   retrying the same slow/unknown model would only make the donor wait longer.
+// Returns the last response/data (ok or not) so the caller can build a friendly error message.
+// ---------------------------------------------------------------------------
+async function callGemini(requestBody: string): Promise<{ response: any; data: any }> {
+  const models = geminiFallbackModel && geminiFallbackModel !== geminiModel ? [geminiModel, geminiFallbackModel] : [geminiModel];
+  const retrySameModel = [429, 500, 503];
+  const skipToNextModel = [504, 404];
+  let response: any = { ok: false, status: 504 };
+  let data: any = {};
+  for (const model of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const startedAt = Date.now();
+      try {
+        response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-goog-api-key': geminiKey },
+          body: requestBody,
+          signal: AbortSignal.timeout(geminiTimeoutMs), // keep scanner responsive
+        });
+        data = await response.json().catch(() => ({}));
+        console.log(`Gemini ${model} answered ${response.status} in ${Date.now() - startedAt} ms`);
+      } catch (e: any) {
+        console.warn(`Gemini ${model} request failed after ${Date.now() - startedAt} ms:`, e?.name || e);
+        response = { ok: false, status: 504 };
+        data = {};
+      }
+      if (response.ok) return { response, data };
+      if (skipToNextModel.includes(response.status)) break; // go to the fallback model
+      if (!retrySameModel.includes(response.status)) return { response, data }; // e.g. 400/403: another model will not help
+      console.warn(`Gemini ${response.status} on ${model} (attempt ${attempt + 1}/2), retrying...`);
+      await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+  }
+  return { response, data };
+}
+
+// ---------------------------------------------------------------------------
 // AI Item Scanner: POST /api/scan  { image: "data:image/jpeg;base64,..." }
 // Identifies the main donation item in a photo using the Google Gemini API.
 // The API key stays on the server and is never sent to the browser.
@@ -637,35 +680,9 @@ app.post('/api/scan', authenticate, requireRole('donor'), express.json({ limit: 
       }],
       generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 1024 },
     });
-    // Google returns 503/429 during demand spikes. Retry a few times (and optionally
-    // fall back to GEMINI_FALLBACK_MODEL) before giving up.
-    const retryable = [429, 500, 503];
-    const models = geminiFallbackModel && geminiFallbackModel !== geminiModel ? [geminiModel, geminiFallbackModel] : [geminiModel];
-    let aiResponse: any = null;
-    let aiData: any = {};
-    for (const model of models) {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const startedAt = Date.now();
-        try {
-          aiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', 'x-goog-api-key': geminiKey },
-            body: requestBody,
-            signal: AbortSignal.timeout(18000), // keep scanner responsive
-          });
-          aiData = await aiResponse.json().catch(() => ({}));
-          console.log(`Gemini ${model} answered ${aiResponse.status} in ${Date.now() - startedAt} ms`);
-        } catch (e: any) {
-          console.warn(`Gemini ${model} request failed after ${Date.now() - startedAt} ms:`, e?.name || e);
-          aiResponse = { ok: false, status: 504 };
-          aiData = {};
-        }
-        if (aiResponse.ok || !retryable.includes(aiResponse.status)) break;
-        console.warn(`Gemini ${aiResponse.status} on ${model} (attempt ${attempt + 1}/3), retrying...`);
-        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
-      }
-      if (aiResponse.ok || !retryable.includes(aiResponse.status)) break;
-    }
+    // Google returns 503/429 during demand spikes and can time out. callGemini retries and
+    // falls back to GEMINI_FALLBACK_MODEL before giving up.
+    const { response: aiResponse, data: aiData } = await callGemini(requestBody);
     if (!aiResponse.ok) {
       console.error('Gemini API error:', aiResponse.status, JSON.stringify(aiData));
       const reason = aiResponse.status === 400 || aiResponse.status === 403 ? 'Check the GEMINI_API_KEY value.' : aiResponse.status === 404 ? 'Check the GEMINI_MODEL name.' : aiResponse.status === 429 ? 'The Gemini quota is exhausted; try again later.' : aiResponse.status === 503 ? 'Google is busy right now; please try again in a minute.' : aiResponse.status === 504 ? 'The AI took too long to respond. Please try again.' : 'Please try again.';
@@ -711,7 +728,10 @@ const speechDonationSchema = z.object({
   transcript: z.string().trim().min(4).max(1200),
 });
 
-const SPEECH_SCAN_SYSTEM = `Extract donation details only when the transcript explicitly describes donating a supported item.
+// Built per request so "today" / "tomorrow" are always resolved against the CURRENT date
+// (a constant built at startup would go stale while the server keeps running).
+function buildSpeechScanSystem(): string {
+  return `Extract donation details only when the transcript explicitly describes donating a supported item.
 Supported item names are exactly: ${JSON.stringify(SCAN_ITEMS)}.
 Do not invent an item, quantity, address, date, condition, or category. If this is not a donation or the item is unsupported/unclear, return itemName "Others", customName "", category "Other", quantity 0, confidence 0, and a short explanation in description.
 Return ONLY valid JSON with keys:
@@ -726,6 +746,7 @@ pickupDate: date in YYYY-MM-DD only when an unambiguous calendar date is stated;
 confidence: number 0-1.
 description: short summary.
 Never invent an address or date. If item is clearly named but quantity is not spoken, use 1. Confidence must be calibrated; use below 0.55 if the supported item is uncertain.`;
+}
 
 app.post('/api/scan/speech', authenticate, requireRole('donor'), async (req: AuthedRequest, res, next) => {
   try {
@@ -735,30 +756,14 @@ app.post('/api/scan/speech', authenticate, requireRole('donor'), async (req: Aut
     if (scanRateLimited(req.auth!.id)) return res.status(429).json({ message: 'Too many AI scans. Please wait a minute and try again.' });
 
     const prompt = JSON.stringify({
-      systemInstruction: { parts: [{ text: SPEECH_SCAN_SYSTEM }] },
+      systemInstruction: { parts: [{ text: buildSpeechScanSystem() }] },
       contents: [{ role: 'user', parts: [{ text: `Extract donation fields from this transcript: ${parsedBody.data.transcript}` }] }],
       generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 1024 },
     });
-    const models = geminiFallbackModel && geminiFallbackModel !== geminiModel ? [geminiModel, geminiFallbackModel] : [geminiModel];
-    let aiResponse: any = null;
-    let aiData: any = {};
-    for (const model of models) {
-      try {
-        aiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-goog-api-key': geminiKey },
-          body: prompt,
-          signal: AbortSignal.timeout(18000),
-        });
-        aiData = await aiResponse.json().catch(() => ({}));
-      } catch {
-        aiResponse = { ok: false, status: 504 };
-        aiData = {};
-      }
-      if (aiResponse.ok || ![429, 500, 503, 504].includes(aiResponse.status)) break;
-    }
+    const { response: aiResponse, data: aiData } = await callGemini(prompt);
     if (!aiResponse?.ok) {
       const status = aiResponse?.status;
+      console.error('Gemini speech API error:', status, JSON.stringify(aiData));
       const message = status === 429 ? 'The Gemini quota is exhausted; try again later.' : status === 404 ? 'Check the GEMINI_MODEL name.' : status === 504 ? 'AI speech extraction timed out. Please try again.' : 'The AI service could not understand the speech. Please try again.';
       return res.status(502).json({ message });
     }
