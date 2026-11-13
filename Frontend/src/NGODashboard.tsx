@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 
 type User = { id: string; email: string; role: 'ngo'; displayName: string };
+type NearbyPickup = { id: string; itemName: string; pickupAddress: string; pickupLatitude?: number | null; pickupLongitude?: number | null; ngoPickupLocationAddress?: string | null; ngoPickupLocationLatitude?: number | null; ngoPickupLocationLongitude?: number | null; distance?: number | null };
 type RequestStatus = 'Pending' | 'Approved' | 'Rejected' | 'Fulfilled' | 'Cancelled';
 type NgoRequest = {
   id: string; itemName: string; category: string; quantity: number; unit?: string; receivedQuantity?: number; remainingQuantity?: number;
@@ -26,12 +27,210 @@ type MatchedDonation = {
   scheduleNote?: string | null; scheduleStatus?: ScheduleStatus | null;
   scheduleResponseNote?: string | null; scheduleRespondedAt?: string | null;
   scheduleReceivedAt?: string | null; scheduleProofs?: { id: string; kind: ProofKind; createdAt: string }[] | null;
+  pickupLatitude?: number | null; pickupLongitude?: number | null;
+  // NGO-selected pickup location, returned by the backend after confirmation.
+  ngoPickupLocationAddress?: string | null;
+  ngoPickupLocationLatitude?: number | null;
+  ngoPickupLocationLongitude?: number | null;
 };
 type Section = 'Dashboard' | 'Create Request' | 'My Requests' | 'Matched Donations' | 'Settings';
 type Notice = { kind: 'success' | 'error' | 'info'; text: string };
 type Responding = { match: MatchedDonation; action: 'confirm' | 'reject' };
 
 const API_BASE = (((import.meta as any).env?.VITE_API_BASE_URL as string | undefined) || 'http://localhost:4000').replace(/\/$/, '');
+
+type GeoPoint = { latitude: number; longitude: number; label: string; detail?: string };
+declare global { interface Window { L?: any; __aibridgeLeafletPromise?: Promise<any>; } }
+async function loadLeaflet(): Promise<any> {
+  if (window.L) return window.L;
+  if (!window.__aibridgeLeafletPromise) {
+    window.__aibridgeLeafletPromise = new Promise((resolve, reject) => {
+      if (!document.querySelector('link[data-aibridge-leaflet]')) {
+        const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'; link.dataset.aibridgeLeaflet = '1'; document.head.appendChild(link);
+      }
+      const existing = document.querySelector('script[data-aibridge-leaflet]') as HTMLScriptElement | null;
+      if (existing) { existing.addEventListener('load', () => resolve(window.L)); existing.addEventListener('error', reject); if (window.L) resolve(window.L); return; }
+      const script = document.createElement('script'); script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'; script.async = true; script.dataset.aibridgeLeaflet = '1';
+      script.onload = () => window.L ? resolve(window.L) : reject(new Error('Map library could not be initialized.'));
+      script.onerror = () => reject(new Error('Map library could not be loaded.')); document.head.appendChild(script);
+    });
+  }
+  return window.__aibridgeLeafletPromise;
+}
+function GeoMap({ center, markers, height = 300, centerLabel = 'Map center' }: { center: { latitude: number; longitude: number }; markers: GeoPoint[]; height?: number; centerLabel?: string }) {
+  const host = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    let map: any = null; let disposed = false;
+    loadLeaflet().then((L) => {
+      if (disposed || !host.current) return;
+      map = L.map(host.current, { scrollWheelZoom: false }).setView([center.latitude, center.longitude], 11);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+      const all = [{ latitude: center.latitude, longitude: center.longitude, label: centerLabel, detail: 'Reference location' }, ...markers];
+      const bounds: any[] = [];
+      all.forEach((p, i) => {
+        if (!Number.isFinite(Number(p.latitude)) || !Number.isFinite(Number(p.longitude))) return;
+        const point = [Number(p.latitude), Number(p.longitude)]; bounds.push(point);
+        const marker = L.marker(point).addTo(map);
+        marker.bindPopup(`<strong>${String(p.label).replace(/[<>&]/g, '')}</strong>${p.detail ? `<br/>${String(p.detail).replace(/[<>&]/g, '')}` : ''}`);
+      });
+      if (bounds.length > 1) map.fitBounds(bounds, { padding: [28, 28], maxZoom: 13 });
+    }).catch(() => { if (host.current) host.current.innerHTML = '<div style="padding:24px;text-align:center;color:#64748b;font-size:12px">Map could not be loaded. Check your internet connection.</div>'; });
+    return () => { disposed = true; if (map) map.remove(); };
+  }, [center.latitude, center.longitude, JSON.stringify(markers)]);
+  return <div ref={host} style={{ height, width: '100%', zIndex: 0 }} className="rounded-xl bg-slate-100" aria-label="Location map" />;
+}
+
+function NgoPickupLocationPicker({ address, onAddressChange, point, onPointChange }: {
+  address: string; onAddressChange: (value: string) => void;
+  point: { latitude: number; longitude: number } | null;
+  onPointChange: (value: { latitude: number; longitude: number } | null) => void;
+}) {
+  const [suggestions, setSuggestions] = useState<any[]>([]);
+  const [open, setOpen] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const q = address.trim();
+    if (q.length < 3 || point) { setSuggestions([]); setOpen(false); return; }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setSearching(true);
+      try {
+        const response = await fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lang=en&limit=7`);
+        const data = await response.json();
+        if (!cancelled) {
+          setSuggestions((data.features || []).filter((f: any) => {
+            const c = f?.geometry?.coordinates;
+            return Array.isArray(c) && Number.isFinite(Number(c[0])) && Number.isFinite(Number(c[1]));
+          }));
+          setOpen(true);
+        }
+      } catch { if (!cancelled) setError('Address search is unavailable. Try another address or use live GPS.'); }
+      finally { if (!cancelled) setSearching(false); }
+    }, 350);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [address, point]);
+  const labelFor = (f: any) => {
+    const p = f?.properties || {};
+    return [p.name, p.street, p.suburb, p.city || p.town || p.village, p.state, p.postcode, p.country]
+      .filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(', ');
+  };
+  function choose(f: any) {
+    const [longitude, latitude] = f.geometry.coordinates;
+    onAddressChange(labelFor(f) || `${latitude}, ${longitude}`);
+    onPointChange({ latitude: Number(latitude), longitude: Number(longitude) });
+    setSuggestions([]); setOpen(false); setError('');
+  }
+  async function useLive() {
+    if (!navigator.geolocation) { setError('This browser does not support GPS location.'); return; }
+    setLocating(true); setError('');
+    navigator.geolocation.getCurrentPosition(async position => {
+      const latitude = position.coords.latitude, longitude = position.coords.longitude;
+      try {
+        const response = await fetch(`https://photon.komoot.io/reverse?lat=${latitude}&lon=${longitude}&lang=en`);
+        const data = await response.json().catch(() => ({}));
+        const label = labelFor(data?.features?.[0]) || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+        onAddressChange(label); onPointChange({ latitude, longitude });
+      } catch {
+        onAddressChange(`${latitude.toFixed(6)}, ${longitude.toFixed(6)}`);
+        onPointChange({ latitude, longitude });
+      } finally { setLocating(false); }
+    }, e => {
+      setLocating(false);
+      setError(e.code === 1 ? 'Location permission denied. Allow GPS access and try again.' : 'Could not detect GPS location.');
+    }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+  }
+  return <div className="mt-3">
+    <label className="block text-xs font-semibold text-slate-800">NGO destination address</label>
+    <div className="relative mt-1.5">
+      <input value={address} onChange={e => { onAddressChange(e.target.value); onPointChange(null); setError(''); }} onFocus={() => suggestions.length && setOpen(true)}
+        placeholder="Search NGO destination address, area or PIN code" className="field" autoComplete="off" />
+      {open && suggestions.length > 0 && <div className="absolute left-0 right-0 top-full z-[90] mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1 shadow-xl">
+        {suggestions.map((f, i) => <button key={`${f.geometry.coordinates.join(',')}-${i}`} type="button" onMouseDown={e => e.preventDefault()} onClick={() => choose(f)}
+          className="block w-full rounded-md px-3 py-2 text-left text-xs hover:bg-emerald-50"><b className="block">{labelFor(f).split(',')[0] || 'Location'}</b><span className="text-slate-500">{labelFor(f)}</span></button>)}
+      </div>}
+      {searching && <p className="mt-1 text-[10px] text-slate-500">Searching locations…</p>}
+    </div>
+    <button type="button" onClick={() => void useLive()} disabled={locating} className="mt-2 inline-flex items-center gap-2 rounded-lg bg-[#0F9D8A] px-3 py-2 text-xs font-semibold text-white disabled:opacity-60">
+      <MapPin size={14}/>{locating ? 'Detecting live location…' : 'Use Live Location'}
+    </button>
+    {point && <div className="mt-4 overflow-hidden rounded-xl border border-emerald-200 bg-white shadow-sm">
+      <div className="flex items-start gap-3 bg-emerald-50/80 px-4 py-3">
+        <span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-white text-emerald-700 shadow-sm"><MapPin size={16}/></span>
+        <div className="min-w-0 flex-1"><p className="text-[10px] font-bold uppercase tracking-wide text-emerald-800">Selected NGO destination</p><p className="mt-1 break-words text-xs font-semibold leading-5 text-slate-800">{address}</p><p className="mt-1 text-[10px] tabular-nums text-slate-500">{point.latitude.toFixed(5)}, {point.longitude.toFixed(5)}</p></div>
+        <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-1 text-[9px] font-bold text-emerald-800">Selected</span>
+      </div>
+      <div className="border-t border-emerald-100 p-2"><GeoMap center={point} markers={[]} height={190} centerLabel="NGO destination"/></div>
+    </div>}
+    {!point && <p className="mt-2 text-[10px] text-[#5B6779]">Choose a destination from the suggestions or use Live Location. The selected destination and map point will be shared with the donor.</p>}
+    {error && <p className="mt-2 text-xs text-rose-600">{error}</p>}
+  </div>;
+}
+
+async function geocodeAddress(address: string): Promise<{ latitude: number; longitude: number }> {
+  const cleanAddress = address.trim().replace(/\s+/g, ' ');
+  if (cleanAddress.length < 5) {
+    throw new Error('Enter a complete pickup address with area/locality, city and PIN code.');
+  }
+  if (/^(india|karnataka|uttarakhand|bihar|delhi|maharashtra|uttar pradesh)$/i.test(cleanAddress)) {
+    throw new Error('Address is too broad. Enter your street/area, city, state and PIN code.');
+  }
+
+  const query = /\bindia\b/i.test(cleanAddress) ? cleanAddress : `${cleanAddress}, India`;
+  const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&lang=en&limit=10`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
+  } catch {
+    throw new Error('Address map lookup failed. Check your internet connection and try again.');
+  }
+  if (!response.ok) throw new Error('Map lookup is temporarily unavailable. Please try again.');
+
+  let data: any;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error('Map service returned an invalid response. Please try again.');
+  }
+
+  const features = Array.isArray(data?.features) ? data.features : [];
+  const indiaFeatures = features.filter((f: any) =>
+    String(f?.properties?.country || '').toLowerCase() === 'india'
+  );
+  const candidates = indiaFeatures.length ? indiaFeatures : features;
+
+  const valid = candidates
+    .map((feature: any) => {
+      const coords = feature?.geometry?.coordinates;
+      const longitude = Number(coords?.[0]);
+      const latitude = Number(coords?.[1]);
+      const p = feature?.properties || {};
+      const detailCount = [
+        p.name, p.street, p.housenumber, p.postcode, p.city, p.town,
+        p.village, p.suburb, p.district
+      ].filter(Boolean).length;
+      return { longitude, latitude, detailCount };
+    })
+    .filter((p: any) =>
+      Number.isFinite(p.latitude) && Number.isFinite(p.longitude) &&
+      p.latitude >= -90 && p.latitude <= 90 &&
+      p.longitude >= -180 && p.longitude <= 180
+    )
+    .sort((a: any, b: any) => b.detailCount - a.detailCount);
+
+  if (!valid.length) {
+    throw new Error('Address not found. Enter the complete pickup area, city, state and PIN code.');
+  }
+
+  // Photon may omit optional street/postcode fields for a valid locality result.
+  // Do not reject a valid coordinate only because those optional fields are absent.
+  return { latitude: valid[0].latitude, longitude: valid[0].longitude };
+}
+
 const MAX_PROOFS = 6;
 const NAV: { label: Section; icon: React.ElementType; description: string }[] = [
   { label: 'Dashboard', icon: LayoutDashboard, description: 'Your organization at a glance' },
@@ -197,22 +396,29 @@ export default function NGODashboard() {
   const [matchFilter, setMatchFilter] = useState<'All' | 'Needs response' | 'Confirmed' | 'Rejected'>('All');
   const [responding, setResponding] = useState<Responding | null>(null);
   const [responseNote, setResponseNote] = useState('');
+  const [ngoPickupAddress, setNgoPickupAddress] = useState('');
+  const [ngoPickupPoint, setNgoPickupPoint] = useState<{ latitude: number; longitude: number } | null>(null);
   // delivery proof photos chosen in the "Confirm pickup" window (uploaded right after the pickup is confirmed)
   const [proofFiles, setProofFiles] = useState<File[]>([]);
   const [proofKind, setProofKind] = useState<ProofKind>('Delivered');
   const [proofBusy, setProofBusy] = useState<string | null>(null); // "<scheduleId>:<kind>" while uploading from a card
   const [form, setForm] = useState(EMPTY_FORM);
   const [editingRequest, setEditingRequest] = useState<NgoRequest | null>(null);
+  const [ngoAddress, setNgoAddress] = useState('');
+  const [ngoLatitude, setNgoLatitude] = useState<number | null>(null);
+  const [ngoLongitude, setNgoLongitude] = useState<number | null>(null);
+  const [locationSaving, setLocationSaving] = useState(false);
 
   useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
 
   const loadData = useCallback(async (mode: 'first' | 'manual' | 'silent' = 'manual') => {
     if (mode === 'manual') setRefreshing(true);
     try {
-      const [me, requestData, matchData] = await Promise.all([
+      const [me, requestData, matchData, locationData] = await Promise.all([
         api<{ user: User }>('/api/auth/me'),
         api<{ requests: NgoRequest[] }>('/api/ngo/requests'),
         api<{ matches: MatchedDonation[] }>('/api/ngo/matched-donations'),
+        api<{ location: { address?: string; latitude?: number; longitude?: number } | null }>('/api/ngo/location'),
       ]);
       if (me.user?.role !== 'ngo') throw new Error('This dashboard is only available to approved NGO accounts.');
       const list = Array.isArray(matchData.matches) ? matchData.matches : [];
@@ -233,6 +439,9 @@ export default function NGODashboard() {
       knownMatches.current = new Set(list.map(m => m.id));
       knownPickups.current = new Set(pendingNow.map(m => m.scheduleId!));
       setUser(me.user);
+      setNgoAddress(locationData.location?.address || '');
+      setNgoLatitude(locationData.location?.latitude == null ? null : Number(locationData.location.latitude));
+      setNgoLongitude(locationData.location?.longitude == null ? null : Number(locationData.location.longitude));
       setRequests(Array.isArray(requestData.requests) ? requestData.requests.map(withUnit) : []);
       setMatches(list);
       setLastSync(new Date());
@@ -343,8 +552,8 @@ export default function NGODashboard() {
   }
 
   // Confirm or reject a donor's pickup schedule. The donor sees the answer on their Matches / My Donations page.
-  function openRespond(match: MatchedDonation, action: 'confirm' | 'reject') { setResponding({ match, action }); setResponseNote(''); setProofFiles([]); setProofKind('Delivered'); }
-  function closeRespond() { setResponding(null); setProofFiles([]); }
+  function openRespond(match: MatchedDonation, action: 'confirm' | 'reject') { setResponding({ match, action }); setResponseNote(''); setProofFiles([]); setProofKind('Delivered'); setNgoPickupAddress(match.ngoPickupLocationAddress || ngoAddress || ''); setNgoPickupPoint(match.ngoPickupLocationLatitude != null && match.ngoPickupLocationLongitude != null ? { latitude: Number(match.ngoPickupLocationLatitude), longitude: Number(match.ngoPickupLocationLongitude) } : (ngoLatitude != null && ngoLongitude != null ? { latitude: ngoLatitude, longitude: ngoLongitude } : null)); }
+  function closeRespond() { setResponding(null); setProofFiles([]); setNgoPickupPoint(null); }
 
   // Photos picked in the confirm window (images only, at most MAX_PROOFS).
   function onPickProofFiles(e: React.ChangeEvent<HTMLInputElement>) {
@@ -371,10 +580,11 @@ export default function NGODashboard() {
     const scheduleId = match.scheduleId!;
     const files = action === 'confirm' ? proofFiles : [];
     const kind = proofKind;
+    if (action === 'confirm' && (!ngoPickupAddress.trim() || !ngoPickupPoint)) { setNotice({ kind: 'error', text: 'Search and select the NGO pickup location, or use Live Location, before confirming.' }); return; }
     setBusy(true); setNotice(null);
     try {
       const result = await api<{ message?: string }>(`/api/ngo/pickup-requests/${encodeURIComponent(scheduleId)}/respond`, {
-        method: 'PATCH', body: JSON.stringify({ action, note: responseNote.trim() }),
+        method: 'PATCH', body: JSON.stringify({ action, note: responseNote.trim(), ...(action === 'confirm' ? { ngoPickupLocationAddress: ngoPickupAddress.trim(), ngoPickupLocationLatitude: ngoPickupPoint!.latitude, ngoPickupLocationLongitude: ngoPickupPoint!.longitude } : {}) }),
       });
       // The pickup is now confirmed (scheduled). Upload the delivery proof photos that were chosen.
       let uploaded = 0; let failed = 0; let lastError = '';
@@ -384,8 +594,9 @@ export default function NGODashboard() {
       }
       closeRespond(); setResponseNote('');
       await loadData('silent'); // reload so fulfilled / remaining and photos update straight away
+      // Start continuous GPS sharing automatically after NGO confirms the pickup.
       if (failed > 0) setNotice({ kind: 'error', text: `Pickup confirmed, but ${failed} photo${failed > 1 ? 's' : ''} could not be uploaded (${lastError}). You can add them again from the donation card.` });
-      else setNotice({ kind: 'success', text: `${result.message || (action === 'confirm' ? 'Pickup confirmed.' : 'Pickup rejected.')}${uploaded ? ` ${uploaded} proof photo${uploaded > 1 ? 's' : ''} uploaded for the donor.` : ''}` });
+      else setNotice({ kind: 'success', text: `${result.message || (action === 'confirm' ? 'Pickup confirmed. Live location sharing has started automatically.' : 'Pickup rejected.')}${uploaded ? ` ${uploaded} proof photo${uploaded > 1 ? 's' : ''} uploaded for the donor.` : ''}` });
     } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Could not send your response.' }); }
     finally { setBusy(false); }
   }
@@ -427,6 +638,48 @@ export default function NGODashboard() {
       setNotice({ kind: 'success', text: result.message || 'Marked as received.' });
     } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Could not mark this donation as received.' }); }
     finally { setBusy(false); }
+  }
+
+  async function useCurrentNgoLocation() {
+    if (!navigator.geolocation) { setNotice({ kind: 'error', text: 'This browser does not support GPS location.' }); return; }
+    setLocationSaving(true); setNotice({ kind: 'info', text: 'Waiting for your device GPS permission…' });
+    navigator.geolocation.getCurrentPosition(async (position) => {
+      try {
+        const lat = position.coords.latitude; const lon = position.coords.longitude;
+        const reverse = await fetch(`https://photon.komoot.io/reverse?lat=${lat}&lon=${lon}&lang=en`);
+        const data = await reverse.json().catch(() => ({}));
+        const p = data?.features?.[0]?.properties || {};
+        const suggested = [p.name, p.street, p.suburb, p.city || p.town || p.village, p.state, p.postcode, p.country].filter(Boolean).join(', ');
+        if (suggested) setNgoAddress(suggested);
+        const address = (suggested || ngoAddress).trim();
+        if (address.length < 5) throw new Error('GPS was found, but the address could not be identified. Enter your full NGO address manually.');
+        const saved = await api<{ message: string; location: { address: string; latitude: number; longitude: number } }>('/api/ngo/location', {
+          method: 'PUT', body: JSON.stringify({ address, latitude: lat, longitude: lon }),
+        });
+        setNgoAddress(saved.location.address); setNgoLatitude(lat); setNgoLongitude(lon);
+        setNotice({ kind: 'success', text: 'Your current NGO location was saved successfully.' });
+      } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Could not save your current location.' }); }
+      finally { setLocationSaving(false); }
+    }, (error) => {
+      setLocationSaving(false);
+      setNotice({ kind: 'error', text: error.code === 1 ? 'Location permission denied. Allow location access and try again.' : 'Could not read GPS location. Please try again.' });
+    }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
+  }
+
+  async function saveNgoLocation(e: React.FormEvent) {
+    e.preventDefault();
+    if (ngoAddress.trim().length < 5) { setNotice({ kind: 'error', text: 'Enter a complete NGO address including city and PIN code.' }); return; }
+    setLocationSaving(true); setNotice(null);
+    try {
+      const point = await geocodeAddress(ngoAddress.trim());
+      const result = await api<{ message: string; location: { address: string; latitude: number; longitude: number } }>('/api/ngo/location', {
+        method: 'PUT', body: JSON.stringify({ address: ngoAddress.trim(), latitude: point.latitude, longitude: point.longitude }),
+      });
+      setNgoLatitude(point.latitude); setNgoLongitude(point.longitude);
+      setNgoAddress(result.location.address);
+      setNotice({ kind: 'success', text: result.message || 'NGO location saved.' });
+    } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Could not save NGO location.' }); }
+    finally { setLocationSaving(false); }
   }
 
   async function logout() {
@@ -586,7 +839,9 @@ export default function NGODashboard() {
                     <Progress got={received(req)} total={req.quantity} unit={req.unit} />
                     {hasSchedule && ss === 'Pending' && <p className="mt-2 text-[10px] text-[#B45309]">This donation is added to “fulfilled” once you confirm its pickup.</p>}
                   </div>}
-                  <div className="col-span-2"><p className="text-[#5B6779]">Pickup location</p><p className="mt-1 flex items-start gap-1.5 font-semibold"><MapPin size={13} className="mt-0.5 shrink-0 text-slate-400" />{m.pickupAddress}</p></div></div>
+                  <div className="col-span-2"><p className="text-[#5B6779]">Donor pickup location</p><p className="mt-1 flex items-start gap-1.5 font-semibold"><MapPin size={13} className="mt-0.5 shrink-0 text-slate-400" />{m.pickupAddress}</p>
+                    {m.pickupLatitude != null && m.pickupLongitude != null ? <div className="mt-3 overflow-hidden rounded-lg border border-[#D9DFE7]"><GeoMap center={{ latitude: Number(m.pickupLatitude), longitude: Number(m.pickupLongitude) }} markers={[]} height={210} centerLabel="Donor pickup location"/></div> : <p className="mt-2 text-[10px] text-amber-700">Donor coordinates were not shared for this donation.</p>}
+                  </div></div>
 
                 {hasSchedule && <div className={`mt-3 rounded-lg border p-4 text-xs ${ss === 'Pending' ? 'border-amber-200 bg-amber-50 text-amber-900' : ss === 'Confirmed' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-rose-200 bg-rose-50 text-rose-800'}`}>
                   <p className="flex items-center gap-2 font-semibold"><CalendarClock size={14} />{ss === 'Pending' ? 'Donor scheduled a pickup · waiting for your response' : ss === 'Confirmed' ? (isReceived ? 'Pickup completed · marked as received' : 'Pickup confirmed and scheduled') : 'You rejected this pickup'}</p>
@@ -616,6 +871,11 @@ export default function NGODashboard() {
 
             {responding && <div className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitResponse} className="my-auto w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
               <div className="flex items-start justify-between gap-4"><div><p className={`text-xs font-semibold ${responding.action === 'confirm' ? 'text-[#0F9D8A]' : 'text-rose-600'}`}>{responding.action === 'confirm' ? 'Confirm & schedule pickup' : 'Reject pickup'}</p><h3 className="dh mt-1 text-xl font-bold">{responding.match.itemName} · {fmtQty(responding.match.quantity, matchUnit(responding.match))}</h3><p className="mt-1 text-xs text-[#5B6779]">{dateLabel(responding.match.schedulePickupDate)} at {timeLabel(responding.match.schedulePickupTime)} · {responding.match.schedulePickupAddress}</p></div><button type="button" onClick={closeRespond} className="rounded-lg p-2 hover:bg-slate-100" aria-label="Close"><X size={18} /></button></div>
+              {responding.action === 'confirm' && <div className="mt-5 rounded-xl border border-[#D9DFE7] p-3">
+                <div><p className="flex items-center gap-2 text-xs font-bold"><MapPin size={14} className="text-[#0F9D8A]" /> Select NGO destination</p>
+                  <p className="mt-1 text-[11px] text-[#5B6779]">Choose where the NGO will take the parcel after collecting it from the donor. Select the destination from the address suggestions or use Live Location. This destination will appear in the donor's My Donations after confirmation.</p></div>
+                <NgoPickupLocationPicker address={ngoPickupAddress} onAddressChange={setNgoPickupAddress} point={ngoPickupPoint} onPointChange={setNgoPickupPoint}/>
+              </div>}
               <div className="mt-5"><Field label={responding.action === 'confirm' ? 'Message to the donor (optional)' : 'Reason for rejecting (optional)'}><textarea rows={3} maxLength={300} value={responseNote} onChange={e => setResponseNote(e.target.value)} placeholder={responding.action === 'confirm' ? 'Who will collect, any instructions…' : 'For example: nobody is available at that time, please pick another day.'} className="field resize-y" /></Field></div>
 
               {responding.action === 'confirm' && <div className="mt-4 rounded-lg border border-dashed border-[#9AA5B5] bg-[#F6F8FB] p-4">
@@ -636,6 +896,13 @@ export default function NGODashboard() {
             <h2 className="dh text-xl font-bold">Settings</h2><p className="mt-1 text-xs text-[#5B6779]">Your signed-in NGO account</p>
             <div className="mt-6 flex items-center gap-4 border-b border-[#E4E9F0] pb-6"><span className="grid h-14 w-14 place-items-center rounded-xl bg-[#0E1726] text-xl font-bold text-white">{initials(user?.displayName || 'NGO')}</span><div className="min-w-0"><p className="truncate font-semibold">{user?.displayName}</p><p className="truncate text-xs text-[#5B6779]">{user?.email}</p></div><span className="ml-auto rounded-md bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">Session verified</span></div>
             <div className="mt-5 grid gap-4 sm:grid-cols-2">{[[CircleUserRound, 'Display name', user?.displayName || '—'], [Mail, 'Email address', user?.email || '—'], [ShieldCheck, 'Account role', 'NGO'], [Clock3, 'Last sync', lastSync ? lastSync.toLocaleTimeString('en-IN') : '—']].map(([Icon, l, v]) => { const I = Icon as React.ElementType; return <div key={l as string} className="flex items-center gap-3 rounded-lg border border-[#E4E9F0] p-4"><span className="grid h-10 w-10 place-items-center rounded-lg bg-[#E6F5F3] text-[#0F9D8A]"><I size={18} /></span><div className="min-w-0"><p className="text-[11px] text-[#5B6779]">{l as string}</p><p className="truncate text-sm font-semibold">{v as string}</p></div></div>; })}</div>
+            <form onSubmit={saveNgoLocation} className="mt-7 rounded-xl border border-[#D9DFE7] p-4 sm:p-5">
+              <div className="flex items-start gap-3"><span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-[#E6F5F3] text-[#0F9D8A]"><MapPin size={19} /></span><div><h3 className="text-sm font-bold">NGO base location</h3><p className="mt-1 text-[11px] leading-5 text-[#5B6779]">Enter your organization address once. It will be used to calculate distance and show your NGO marker to donors.</p></div></div>
+              <label className="mt-4 block text-xs font-semibold">Organization address<input value={ngoAddress} onChange={e => setNgoAddress(e.target.value)} maxLength={300} minLength={5} placeholder="Building, street, city, state, PIN code" className="field mt-1.5" required /></label>
+              {ngoLatitude != null && ngoLongitude != null && <><p className="mt-2 text-[10px] text-[#5B6779]">Saved coordinates: {ngoLatitude.toFixed(5)}, {ngoLongitude.toFixed(5)}</p><div className="mt-3 overflow-hidden rounded-xl"><GeoMap center={{ latitude: ngoLatitude, longitude: ngoLongitude }} markers={[]} height={220} /></div></>}
+              <div className="mt-4 flex flex-wrap gap-2"><button type="button" disabled={locationSaving} onClick={() => void useCurrentNgoLocation()} className="inline-flex items-center gap-2 rounded-lg border border-[#D9DFE7] px-4 py-2.5 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50"><MapPin size={14} />Use current GPS location</button><button disabled={locationSaving} className="btn inline-flex items-center gap-2 px-4 py-2.5 text-xs">{locationSaving ? <RefreshCw size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}{locationSaving ? 'Saving location…' : 'Find on map & save address'}</button></div>
+              <p className="mt-2 text-[10px] text-[#5B6779]">Your location is shared with donors only as your NGO base point. Live pickup tracking remains a separate, opt-in feature.</p>
+            </form>
             <button onClick={logout} className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700 hover:bg-red-100"><LogOut size={16} /> Sign out securely</button>
           </section>}
 

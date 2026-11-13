@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import dns from 'node:dns';
 import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -7,6 +8,38 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { pool } from './db.js';
+
+// Prefer IPv4 addresses. Some routers (e.g. JioFiber) return only IPv6 records for Neon, which caused ENOTFOUND.
+dns.setDefaultResultOrder('ipv4first');
+
+// ---------------------------------------------------------------------------
+// Database resilience (applied here so db.ts does not need to change).
+// - An idle connection dropped by Neon/network must not crash Node.
+// - DNS / connection-refused errors happen BEFORE a connection exists, so retrying them can never
+//   run a statement twice. pool.query() and pool.connect() are retried up to 3 times.
+// ---------------------------------------------------------------------------
+(pool as any).on('error', (error: any) => {
+  console.warn('Idle database connection error (ignored, a new one will be opened):', error?.code || error?.message || error);
+});
+const DB_RETRYABLE = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED']);
+const DB_RETRY_DELAYS_MS = [300, 800, 1500];
+async function withDbRetry<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run();
+    } catch (error: any) {
+      if (!DB_RETRYABLE.has(String(error?.code || '')) || attempt >= DB_RETRY_DELAYS_MS.length) throw error;
+      console.warn(`Database connection problem (${error.code}), retrying (${attempt + 1}/${DB_RETRY_DELAYS_MS.length})...`);
+      await new Promise((resolve) => setTimeout(resolve, DB_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+const originalPoolQuery = (pool as any).query.bind(pool);
+const originalPoolConnect = (pool as any).connect.bind(pool);
+(pool as any).query = (...args: any[]) =>
+  typeof args[args.length - 1] === 'function' ? originalPoolQuery(...args) : withDbRetry(() => originalPoolQuery(...args));
+(pool as any).connect = (...args: any[]) =>
+  typeof args[0] === 'function' ? originalPoolConnect(...args) : withDbRetry(() => originalPoolConnect());
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -34,6 +67,9 @@ const unitSchema = z.enum(UNITS).default('pcs');
 const UNIT_SQL_LIST = UNITS.map((u) => `'${u}'`).join(',');
 
 app.disable('x-powered-by');
+// Set TRUST_PROXY=1 in .env when the API runs behind Render / Nginx / Cloudflare so req.ip is the real visitor IP
+// (needed for correct per-IP rate limits).
+if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY) || process.env.TRUST_PROXY);
 
 // ---------------------------------------------------------------------------
 // Fulfilled quantity of an NGO request. It is calculated LIVE from the real records, so it can
@@ -91,7 +127,9 @@ async function initializeDatabase(): Promise<void> {
     ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'approved'
     CHECK (approval_status IN ('pending', 'approved', 'rejected'))
   `);
-  console.log('User approval status schema ready.');
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS location_latitude DOUBLE PRECISION NULL`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS location_longitude DOUBLE PRECISION NULL`);
+  console.log('User approval and geolocation schema ready.');
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS donations (
@@ -110,6 +148,8 @@ async function initializeDatabase(): Promise<void> {
   `);
   // Unit of the quantity (kg, litre, pcs...). Old rows default to 'pcs'.
   await pool.query(`ALTER TABLE donations ADD COLUMN IF NOT EXISTS unit TEXT NOT NULL DEFAULT 'pcs' CHECK (unit IN (${UNIT_SQL_LIST}))`);
+  await pool.query(`ALTER TABLE donations ADD COLUMN IF NOT EXISTS pickup_latitude DOUBLE PRECISION NULL`);
+  await pool.query(`ALTER TABLE donations ADD COLUMN IF NOT EXISTS pickup_longitude DOUBLE PRECISION NULL`);
   await pool.query(`CREATE INDEX IF NOT EXISTS donations_donor_created_idx ON donations(donor_id, created_at DESC)`);
   console.log('Donations schema ready.');
 
@@ -175,6 +215,14 @@ async function initializeDatabase(): Promise<void> {
   // Delivery proof: the NGO uploads pickup/delivery photos when it schedules (confirms) the pickup,
   // and can add more until it marks the pickup received. The donor sees them in My Donations > View details.
   await pool.query(`ALTER TABLE pickup_schedules ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ NULL`);
+  // Persist the donor's exact pickup coordinates independently from the NGO destination.
+  await pool.query(`ALTER TABLE pickup_schedules ADD COLUMN IF NOT EXISTS pickup_latitude DOUBLE PRECISION NULL`);
+  await pool.query(`ALTER TABLE pickup_schedules ADD COLUMN IF NOT EXISTS pickup_longitude DOUBLE PRECISION NULL`);
+  await pool.query(`ALTER TABLE pickup_schedules ADD COLUMN IF NOT EXISTS ngo_pickup_location_address TEXT NULL`);
+  await pool.query(`ALTER TABLE pickup_schedules ADD COLUMN IF NOT EXISTS ngo_pickup_location_latitude DOUBLE PRECISION NULL`);
+  await pool.query(`ALTER TABLE pickup_schedules ADD COLUMN IF NOT EXISTS ngo_pickup_location_longitude DOUBLE PRECISION NULL`);
+  // Remove obsolete live-GPS tracking data and columns; NGO destination is stored separately above.
+  await pool.query(`ALTER TABLE pickup_schedules DROP COLUMN IF EXISTS tracking_latitude, DROP COLUMN IF EXISTS tracking_longitude, DROP COLUMN IF EXISTS tracking_accuracy, DROP COLUMN IF EXISTS tracking_active, DROP COLUMN IF EXISTS tracking_updated_at`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS delivery_proofs (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -331,6 +379,431 @@ app.get('/api/health', async (_req, res) => {
   catch { res.status(503).json({ status: 'error', database: 'unavailable' }); }
 });
 
+// ---------------------------------------------------------------------------
+// Address autocomplete + reverse geocoding (FREE providers, cached, automatic fallback).
+//   GET /api/geocode/search?q=...&lat=..&lon=..
+//   GET /api/geocode/reverse?lat=..&lon=..        (used by the "Live location" button)
+// Optional .env: GEOCODE_CONTACT_EMAIL, GEOCODE_COUNTRY, GEOAPIFY_API_KEY, PHOTON_URL, NOMINATIM_URL,
+//                GEOCODE_PROVIDERS, GEOCODE_HEDGE_MS
+//
+// Live location (reverse) is tuned for speed AND accuracy:
+//   - all enabled providers are queried IN PARALLEL (no waiting for a slow one to fail first),
+//   - every answer is scored by how precise it is (house number > street > area > city),
+//   - as soon as a street-level answer arrives the others get a very short grace time (REVERSE_GRACE_MS),
+//     then the MOST precise answer wins,
+//   - results are cached by ~1 metre (5 decimals) and live-location bursts have their own higher rate limit.
+// ---------------------------------------------------------------------------
+const COUNTRY = (process.env.GEOCODE_COUNTRY || 'in').toLowerCase();
+const CONTACT = process.env.GEOCODE_CONTACT_EMAIL || '';
+const GEOAPIFY_KEY = process.env.GEOAPIFY_API_KEY || '';
+const PHOTON_URL = (process.env.PHOTON_URL || 'https://photon.komoot.io').replace(/\/+$/, '');
+const NOMINATIM_URL = (process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org').replace(/\/+$/, '');
+const HEDGE_MS = Number(process.env.GEOCODE_HEDGE_MS || 1400);
+const TIMEOUT_MS = 4500;
+// Reverse (live location) timings: hard timeout per provider, and how long to wait for a more precise
+// answer after the first street-level answer has already arrived.
+const REVERSE_TIMEOUT_MS = 3500;
+const REVERSE_GRACE_MS = 350;
+const INDIA_BBOX = '68.1,6.5,97.4,35.8'; // minLon,minLat,maxLon,maxLat
+const USER_AGENT = `AI-Bridge-Network/1.0 (address search${CONTACT ? `; ${CONTACT}` : ''})`;
+
+type Bias = { lat: number; lon: number } | null;
+type Feature = {
+  type: 'Feature';
+  geometry: { type: 'Point'; coordinates: [number, number] };
+  properties: Record<string, any>;
+};
+type Provider = {
+  name: string;
+  enabled: boolean;
+  search: (q: string, bias: Bias, signal: AbortSignal) => Promise<Feature[]>;
+  reverse: (lat: number, lon: number, signal: AbortSignal) => Promise<Feature[]>;
+};
+
+// ---------------------------------------------------------------- helpers
+function buildLabel(p: Record<string, any>): string {
+  const line1 = [p.housenumber, p.street].filter(Boolean).join(' ');
+  const parts = [p.name, line1, p.district, p.city, p.state, p.postcode, p.country]
+    .map((x) => String(x || '').trim()).filter(Boolean);
+  const seen = new Set<string>();
+  return parts.filter((x) => { const k = x.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }).join(', ');
+}
+
+function makeFeature(lon: number, lat: number, p: Record<string, any>): Feature | null {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  const props = { ...p };
+  props.label = String(props.label || '').trim() || buildLabel(props);
+  return { type: 'Feature', geometry: { type: 'Point', coordinates: [lon, lat] }, properties: props };
+}
+const clean = (list: (Feature | null)[]): Feature[] => list.filter((f): f is Feature => !!f);
+
+async function getJson(url: string, signal: AbortSignal): Promise<any> {
+  const r = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': USER_AGENT }, signal });
+  if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status });
+  return r.json();
+}
+
+function distanceKm(aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const R = 6371, rad = Math.PI / 180;
+  const dLat = (bLat - aLat) * rad, dLon = (bLon - aLon) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(aLat * rad) * Math.cos(bLat * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+// ---------------------------------------------------------------- Photon
+const mapPhoton = (f: any): Feature | null => {
+  const p = f?.properties || {};
+  const c = f?.geometry?.coordinates;
+  if (!Array.isArray(c)) return null;
+  if (COUNTRY && p.countrycode && String(p.countrycode).toLowerCase() !== COUNTRY) return null; // keep results inside the target country
+  return makeFeature(Number(c[0]), Number(c[1]), {
+    name: p.name || '', street: p.street || '', housenumber: p.housenumber || '',
+    district: p.district || p.locality || '', city: p.city || p.county || '', state: p.state || '',
+    postcode: p.postcode || '', country: p.country || '', source: 'photon',
+  });
+};
+const photon: Provider = {
+  name: 'photon',
+  enabled: true,
+  async search(q, bias, signal) {
+    const b = bias ? `&lat=${bias.lat}&lon=${bias.lon}` : '';
+    const bbox = COUNTRY === 'in' ? `&bbox=${INDIA_BBOX}` : '';
+    const data = await getJson(`${PHOTON_URL}/api/?q=${encodeURIComponent(q)}&lang=en&limit=10${b}${bbox}`, signal);
+    return clean((data.features || []).map(mapPhoton));
+  },
+  async reverse(lat, lon, signal) {
+    // limit=3 keeps the answer small and fast; the closest hit is always first.
+    const data = await getJson(`${PHOTON_URL}/reverse?lat=${lat}&lon=${lon}&lang=en&limit=3`, signal);
+    return clean((data.features || []).map(mapPhoton));
+  },
+};
+
+// ---------------------------------------------------------------- Nominatim (throttled: max 1 request/second)
+let nominatimGate: Promise<void> = Promise.resolve();
+let nominatimLast = 0;
+function nominatimSlot(signal: AbortSignal): Promise<void> {
+  const next = nominatimGate.then(async () => {
+    const wait = Math.max(0, nominatimLast + 1100 - Date.now());
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    nominatimLast = Date.now();
+  });
+  nominatimGate = next.catch(() => undefined);
+  return new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+    next.then(resolve, reject);
+  });
+}
+const mapNominatim = (r: any): Feature | null => {
+  const a = r?.address || {};
+  return makeFeature(Number(r.lon), Number(r.lat), {
+    name: r.name || a.amenity || a.building || a.shop || '',
+    street: a.road || a.pedestrian || '', housenumber: a.house_number || '',
+    district: a.suburb || a.neighbourhood || a.quarter || '',
+    city: a.city || a.town || a.village || a.county || '', state: a.state || '',
+    postcode: a.postcode || '', country: a.country || '', label: r.display_name, source: 'nominatim',
+  });
+};
+const nominatim: Provider = {
+  name: 'nominatim',
+  enabled: true,
+  async search(q, bias, signal) {
+    await nominatimSlot(signal);
+    const cc = COUNTRY ? `&countrycodes=${COUNTRY}` : '';
+    const email = CONTACT ? `&email=${encodeURIComponent(CONTACT)}` : '';
+    const data = await getJson(`${NOMINATIM_URL}/search?q=${encodeURIComponent(q)}&format=jsonv2&addressdetails=1&limit=8&accept-language=en${cc}${email}`, signal);
+    return clean((Array.isArray(data) ? data : []).map(mapNominatim));
+  },
+  async reverse(lat, lon, signal) {
+    await nominatimSlot(signal);
+    const email = CONTACT ? `&email=${encodeURIComponent(CONTACT)}` : '';
+    const data = await getJson(`${NOMINATIM_URL}/reverse?lat=${lat}&lon=${lon}&format=jsonv2&addressdetails=1&zoom=18&accept-language=en${email}`, signal);
+    return data && !data.error ? clean([mapNominatim(data)]) : [];
+  },
+};
+
+// ---------------------------------------------------------------- Geoapify (optional, free plan)
+const mapGeoapify = (f: any): Feature | null => {
+  const p = f?.properties || {};
+  return makeFeature(Number(p.lon), Number(p.lat), {
+    name: p.name || p.address_line1 || '', street: p.street || '', housenumber: p.housenumber || '',
+    district: p.suburb || p.district || '', city: p.city || p.town || p.village || p.county || '',
+    state: p.state || '', postcode: p.postcode || '', country: p.country || '', label: p.formatted, source: 'geoapify',
+  });
+};
+const geoapify: Provider = {
+  name: 'geoapify',
+  enabled: !!GEOAPIFY_KEY,
+  async search(q, bias, signal) {
+    const b = bias ? `&bias=proximity:${bias.lon},${bias.lat}` : '';
+    const data = await getJson(`https://api.geoapify.com/v1/geocode/autocomplete?text=${encodeURIComponent(q)}&filter=countrycode:${COUNTRY}${b}&limit=8&lang=en&format=geojson&apiKey=${GEOAPIFY_KEY}`, signal);
+    return clean((data.features || []).map(mapGeoapify));
+  },
+  async reverse(lat, lon, signal) {
+    const data = await getJson(`https://api.geoapify.com/v1/geocode/reverse?lat=${lat}&lon=${lon}&lang=en&format=geojson&apiKey=${GEOAPIFY_KEY}`, signal);
+    return clean((data.features || []).map(mapGeoapify));
+  },
+};
+
+const REGISTRY: Record<string, Provider> = { photon, nominatim, geoapify };
+const chain: Provider[] = (process.env.GEOCODE_PROVIDERS || 'photon,nominatim,geoapify')
+  .split(',').map((s) => REGISTRY[s.trim()]).filter((p): p is Provider => !!p && p.enabled);
+if (!chain.length) chain.push(photon);
+
+// ---------------------------------------------------------------- circuit breaker
+// 3 failures in a row -> provider is skipped for 60 seconds, then it gets another chance.
+const breaker = new Map<string, { fails: number; openUntil: number }>();
+const isOpen = (name: string) => (breaker.get(name)?.openUntil || 0) > Date.now();
+function recordOk(name: string) { breaker.set(name, { fails: 0, openUntil: 0 }); }
+function recordFail(name: string) {
+  const b = breaker.get(name) || { fails: 0, openUntil: 0 };
+  b.fails += 1;
+  if (b.fails >= 3) { b.openUntil = Date.now() + 60_000; b.fails = 0; console.warn(`Geocode provider ${name} paused for 60 s after repeated failures.`); }
+  breaker.set(name, b);
+}
+
+// ---------------------------------------------------------------- hedged execution
+// Start the best provider. If it is slow (HEDGE_MS) or fails, start the next in parallel.
+// The first provider that returns at least one result wins and the others are cancelled.
+async function runChain(call: (p: Provider, s: AbortSignal) => Promise<Feature[]>, providerOrder: Provider[] = chain): Promise<{ features: Feature[]; provider: string }> {
+  const live = providerOrder.filter((p) => !isOpen(p.name));
+  const order = live.length ? live : providerOrder; // if everything is paused, try anyway
+  const controllers: AbortController[] = [];
+  return new Promise((resolve, reject) => {
+    let started = 0, finished = 0, done = false;
+    let lastEmpty: { features: Feature[]; provider: string } | null = null;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (fn: () => void) => { if (done) return; done = true; clearTimeout(timer); controllers.forEach((c) => c.abort()); fn(); };
+    const settle = () => {
+      finished++;
+      if (done) return;
+      if (started < order.length) return startNext();
+      if (finished >= started) finish(() => (lastEmpty ? resolve(lastEmpty) : reject(new Error('All geocode providers failed'))));
+    };
+    const startNext = () => {
+      if (done || started >= order.length) return;
+      const provider = order[started++];
+      const ctrl = new AbortController();
+      controllers.push(ctrl);
+      const t = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+      call(provider, ctrl.signal).then((features) => {
+        clearTimeout(t);
+        recordOk(provider.name);
+        if (features.length) return finish(() => resolve({ features, provider: provider.name }));
+        lastEmpty = { features, provider: provider.name };
+        settle();
+      }).catch((e) => {
+        clearTimeout(t);
+        if (!done) { recordFail(provider.name); console.warn(`Geocode provider ${provider.name} failed:`, e?.name === 'AbortError' ? 'timeout' : e?.message || e); }
+        settle();
+      });
+      clearTimeout(timer);
+      if (started < order.length) timer = setTimeout(startNext, HEDGE_MS);
+    };
+    startNext();
+  });
+}
+
+// ---------------------------------------------------------------- precise reverse geocoding (live location)
+// How precise is one address? house number > street > area > city. Used to pick the best answer.
+function precisionScore(f: Feature): number {
+  const p = f.properties || {};
+  let score = 0;
+  if (p.housenumber) score += 4;
+  if (p.street) score += 3;
+  if (p.name) score += 1;
+  if (p.district) score += 1.5;
+  if (p.city) score += 1;
+  if (p.postcode) score += 0.5;
+  return score;
+}
+
+// Query ALL healthy providers at the same moment. The most precise answer wins:
+//  - a street-level answer arrives -> wait only REVERSE_GRACE_MS for a possibly better one, then answer,
+//  - otherwise wait for the remaining providers (up to REVERSE_TIMEOUT_MS) and use the best they gave.
+async function reverseBest(lat: number, lon: number): Promise<{ features: Feature[]; provider: string }> {
+  const live = chain.filter((p) => !isOpen(p.name));
+  const order = live.length ? live : chain;
+  const controllers: AbortController[] = [];
+  return new Promise((resolve, reject) => {
+    const answers: { features: Feature[]; provider: string; score: number }[] = [];
+    let finished = 0, done = false;
+    let graceTimer: NodeJS.Timeout | undefined;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(graceTimer);
+      controllers.forEach((c) => c.abort());
+      if (!answers.length) return reject(new Error('All geocode providers failed'));
+      answers.sort((a, b) => b.score - a.score);
+      const best = answers[0];
+      // The most precise provider's results come first; other providers' results follow as extra suggestions.
+      const seen = new Set<string>();
+      const merged: Feature[] = [];
+      for (const a of answers) {
+        for (const f of a.features) {
+          const key = String(f.properties.label || '').toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(f);
+        }
+      }
+      resolve({ features: merged.slice(0, 5), provider: best.provider });
+    };
+    for (const provider of order) {
+      const ctrl = new AbortController();
+      controllers.push(ctrl);
+      const t = setTimeout(() => ctrl.abort(), REVERSE_TIMEOUT_MS);
+      provider.reverse(lat, lon, ctrl.signal).then((features) => {
+        clearTimeout(t);
+        recordOk(provider.name);
+        if (features.length && !done) {
+          const score = Math.max(...features.map(precisionScore));
+          answers.push({ features, provider: provider.name, score });
+          if (score >= 7) finish(); // house number + street: cannot get more precise, answer immediately
+          else if (score >= 3 && !graceTimer) graceTimer = setTimeout(finish, REVERSE_GRACE_MS); // street level: brief grace for a better one
+        }
+      }).catch((e) => {
+        clearTimeout(t);
+        if (!done) { recordFail(provider.name); console.warn(`Reverse geocode provider ${provider.name} failed:`, e?.name === 'AbortError' ? 'timeout' : e?.message || e); }
+      }).finally(() => {
+        finished++;
+        if (finished >= order.length) finish();
+      });
+    }
+  });
+}
+
+// ---------------------------------------------------------------- ranking + de-duplication
+function rank(features: Feature[], q: string, bias: Bias): Feature[] {
+  const query = q.toLowerCase();
+  const seen = new Set<string>();
+  const scored = features.map((f, i) => {
+    const [lon, lat] = f.geometry.coordinates;
+    const name = String(f.properties.name || '').toLowerCase();
+    const label = String(f.properties.label || '').toLowerCase();
+    let score = -i * 0.6; // keep the provider's own order as the base
+    if (name.startsWith(query)) score += 3;
+    else if (name.includes(query)) score += 1.5;
+    if (label.includes(query)) score += 1;
+    if (bias) score -= Math.min(distanceKm(bias.lat, bias.lon, lat, lon) / 40, 6); // nearer = better
+    return { f, score };
+  }).sort((a, b) => b.score - a.score);
+  const out: Feature[] = [];
+  for (const { f } of scored) {
+    const key = `${String(f.properties.label).toLowerCase()}|${f.geometry.coordinates[0].toFixed(4)},${f.geometry.coordinates[1].toFixed(4)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(f);
+    if (out.length >= 7) break;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- cache (LRU + TTL + in-flight de-duplication)
+type Entry = { data: any; fresh: number; stale: number };
+const FRESH_MS = 30 * 60 * 1000;
+const STALE_MS = 24 * 60 * 60 * 1000;
+const MAX_ENTRIES = 4000;
+const cache = new Map<string, Entry>();
+const inflight = new Map<string, Promise<any>>();
+function cacheGet(key: string, allowStale = false) {
+  const e = cache.get(key);
+  if (!e) return null;
+  const now = Date.now();
+  if (now > e.stale) { cache.delete(key); return null; }
+  if (now > e.fresh && !allowStale) return null;
+  cache.delete(key); cache.set(key, e);
+  return e.data;
+}
+function cacheSet(key: string, data: any) {
+  cache.set(key, { data, fresh: Date.now() + FRESH_MS, stale: Date.now() + STALE_MS });
+  if (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value as string);
+}
+async function cached<T>(key: string, load: () => Promise<T>): Promise<T> {
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  const running = inflight.get(key);
+  if (running) return running;
+  const p = load()
+    .then((v) => { cacheSet(key, v); return v; })
+    .catch((e) => { const stale = cacheGet(key, true); if (stale) return stale; throw e; })
+    .finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+
+// ---------------------------------------------------------------- rate limit (per IP, 1 minute window)
+const hits = new Map<string, number[]>();
+function allow(ip: string): boolean {
+  const now = Date.now();
+  const recent = (hits.get(ip) || []).filter((t) => now - t < 60_000);
+  if (recent.length >= 90) { hits.set(ip, recent); return false; }
+  recent.push(now); hits.set(ip, recent);
+  if (hits.size > 10000) hits.clear();
+  return true;
+}
+// Separate, higher limit for the live-location button so repeated GPS taps never block address search.
+const reverseHits = new Map<string, number[]>();
+function allowReverse(ip: string): boolean {
+  const now = Date.now();
+  const recent = (reverseHits.get(ip) || []).filter((t) => now - t < 60_000);
+  if (recent.length >= 240) { reverseHits.set(ip, recent); return false; }
+  recent.push(now); reverseHits.set(ip, recent);
+  if (reverseHits.size > 10000) reverseHits.clear();
+  return true;
+}
+
+// ---------------------------------------------------------------- routes
+function registerGeocodeRoutes(server: express.Express): void {
+  console.log(`Geocoding providers (priority order): ${chain.map((p) => p.name).join(' > ')}`);
+
+  // GET /api/geocode/search?q=...&lat=..&lon=..   (lat/lon optional: the user's location, ranks nearby results first)
+  server.get('/api/geocode/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().replace(/\s+/g, ' ').slice(0, 180);
+    if (q.length < 3) return res.json({ features: [] });
+    if (!allow(String(req.ip || req.socket.remoteAddress || 'unknown'))) {
+      return res.status(429).json({ message: 'Too many address searches. Please wait a moment and try again.' });
+    }
+    const lat = Number(req.query.lat), lon = Number(req.query.lon);
+    const bias: Bias = Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && (lat || lon) ? { lat, lon } : null;
+    const key = `s:${q.toLowerCase()}|${bias ? `${bias.lat.toFixed(1)},${bias.lon.toFixed(1)}` : '-'}`;
+    try {
+      const result = await cached(key, async () => {
+        const { features, provider } = await runChain((p, s) => p.search(q, bias, s));
+        return { features: rank(features, q, bias), provider };
+      });
+      res.set('Cache-Control', 'public, max-age=300');
+      return res.json(result);
+    } catch {
+      console.warn('Address search failed for query:', q, 'Providers:', chain.map((p) => p.name).join(', '));
+      return res.status(503).json({ message: 'Address suggestions are temporarily unavailable. Check backend internet access and geocoding provider configuration, then try again.' });
+    }
+  });
+
+  // GET /api/geocode/reverse?lat=..&lon=..   (live location button: exact GPS point -> most precise street address)
+  server.get('/api/geocode/reverse', async (req, res) => {
+    const lat = Number(req.query.lat), lon = Number(req.query.lon);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+      return res.status(400).json({ message: 'Valid latitude and longitude are required.' });
+    }
+    if (!allowReverse(String(req.ip || req.socket.remoteAddress || 'unknown'))) {
+      return res.status(429).json({ message: 'Too many requests. Please wait a moment.' });
+    }
+    // 5 decimals is about 1 metre, so the cached address is still exact for the same spot.
+    const key = `r:${lat.toFixed(5)},${lon.toFixed(5)}`;
+    try {
+      const result = await cached(key, () => reverseBest(lat, lon));
+      res.set('Cache-Control', 'public, max-age=300');
+      return res.json(result);
+    } catch {
+      console.warn('Reverse geocoding failed for coordinates:', lat, lon);
+      return res.status(503).json({ message: 'Could not resolve a street address for this GPS point. The coordinates are still available.' });
+    }
+  });
+}
+
+registerGeocodeRoutes(app);
+
 app.post('/api/auth/signup', async (req, res, next) => {
   try {
     const parsed = signupSchema.safeParse(req.body);
@@ -406,6 +879,8 @@ const donationSchema = z.object({
   unit: unitSchema,
   condition: z.enum(['New', 'Like new', 'Good', 'Fair']),
   pickupAddress: z.string().trim().min(5).max(300),
+  pickupLatitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  pickupLongitude: z.number().finite().min(-180).max(180).nullable().optional(),
   pickupDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format'),
 });
 
@@ -417,13 +892,18 @@ app.get('/api/donations', authenticate, requireRole('donor'), async (req: Authed
   try {
     const result = await pool.query(
       `SELECT d.id, d.item_name AS "itemName", d.category AS type, d.quantity, d.unit, d.item_condition AS condition,
-              d.pickup_address AS "pickupAddress", TO_CHAR(d.pickup_date, 'YYYY-MM-DD') AS "pickupDate",
+              d.pickup_address AS "pickupAddress", d.pickup_latitude AS "pickupLatitude", d.pickup_longitude AS "pickupLongitude", TO_CHAR(d.pickup_date, 'YYYY-MM-DD') AS "pickupDate",
               d.status, d.created_at AS "createdAt", d.updated_at AS "updatedAt",
               nrd.request_id AS "pledgedRequestId",
               CASE WHEN ps.id IS NULL THEN NULL ELSE json_build_object(
                 'id', ps.id,
                 'requestId', ps.request_id,
                 'pickupAddress', ps.pickup_address,
+                'pickupLatitude', ps.pickup_latitude,
+                'pickupLongitude', ps.pickup_longitude,
+                'ngoPickupLocationAddress', ps.ngo_pickup_location_address,
+                'ngoPickupLocationLatitude', ps.ngo_pickup_location_latitude,
+                'ngoPickupLocationLongitude', ps.ngo_pickup_location_longitude,
                 'pickupDate', TO_CHAR(ps.pickup_date, 'YYYY-MM-DD'),
                 'pickupTime', TO_CHAR(ps.pickup_time, 'HH24:MI'),
                 'note', ps.note,
@@ -465,11 +945,11 @@ app.post('/api/donations', authenticate, requireRole('donor'), async (req: Authe
       return res.status(400).json({ message: 'Pickup date must be today or a future date.' });
     }
     const result = await pool.query(
-      `INSERT INTO donations (donor_id, item_name, category, quantity, unit, item_condition, pickup_address, pickup_date)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      `INSERT INTO donations (donor_id, item_name, category, quantity, unit, item_condition, pickup_address, pickup_date, pickup_latitude, pickup_longitude)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        RETURNING id, item_name AS "itemName", category AS type, quantity, unit, item_condition AS condition,
-                 pickup_address AS "pickupAddress", TO_CHAR(pickup_date, 'YYYY-MM-DD') AS "pickupDate", status, created_at AS "createdAt"`,
-      [req.auth!.id, data.itemName, data.category, data.quantity, data.unit, data.condition, data.pickupAddress, data.pickupDate]
+                 pickup_address AS "pickupAddress", pickup_latitude AS "pickupLatitude", pickup_longitude AS "pickupLongitude", TO_CHAR(pickup_date, 'YYYY-MM-DD') AS "pickupDate", status, created_at AS "createdAt"`,
+      [req.auth!.id, data.itemName, data.category, data.quantity, data.unit, data.condition, data.pickupAddress, data.pickupDate, data.pickupLatitude ?? null, data.pickupLongitude ?? null]
     );
     return res.status(201).json({ message: 'Donation submitted successfully and is awaiting review.', donation: result.rows[0] });
   } catch (error) { next(error); }
@@ -537,11 +1017,11 @@ app.put('/api/donations/:id', authenticate, requireRole('donor'), async (req: Au
 
     const updated = await client.query(
       `UPDATE donations SET item_name = $3, category = $4, quantity = $5, unit = $6, item_condition = $7,
-              pickup_address = $8, pickup_date = $9, updated_at = NOW()
+              pickup_address = $8, pickup_date = $9, pickup_latitude = $10, pickup_longitude = $11, updated_at = NOW()
        WHERE id = $1 AND donor_id = $2
        RETURNING id, item_name AS "itemName", category AS type, quantity, unit, item_condition AS condition,
-                 pickup_address AS "pickupAddress", TO_CHAR(pickup_date, 'YYYY-MM-DD') AS "pickupDate", status, created_at AS "createdAt"`,
-      [current.id, req.auth!.id, itemName, category, data.quantity, unit, data.condition, data.pickupAddress, data.pickupDate]
+                 pickup_address AS "pickupAddress", pickup_latitude AS "pickupLatitude", pickup_longitude AS "pickupLongitude", TO_CHAR(pickup_date, 'YYYY-MM-DD') AS "pickupDate", status, created_at AS "createdAt"`,
+      [current.id, req.auth!.id, itemName, category, data.quantity, unit, data.condition, data.pickupAddress, data.pickupDate, data.pickupLatitude ?? null, data.pickupLongitude ?? null]
     );
     if (current.request_id) await syncRequestStatus(client, current.request_id);
     await client.query('COMMIT');
@@ -718,7 +1198,6 @@ app.post('/api/scan', authenticate, requireRole('donor'), express.json({ limit: 
   } catch (error) { next(error); }
 });
 
-
 // ---------------------------------------------------------------------------
 // Voice donation extraction: POST /api/scan/speech { transcript }
 // The browser performs speech-to-text; this endpoint securely extracts structured
@@ -829,6 +1308,8 @@ app.get('/api/donor/ngo-requests', authenticate, requireRole('donor'), async (_r
 const ngoPledgeSchema = z.object({
   quantity: z.coerce.number().int().min(1).max(10000),
   pickupAddress: z.string().trim().min(5).max(300),
+  pickupLatitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  pickupLongitude: z.number().finite().min(-180).max(180).nullable().optional(),
   pickupDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format'),
   // The donor NGO-need form currently collects a date but not a time.
   // Use a reasonable default while keeping the existing frontend contract intact.
@@ -864,11 +1345,11 @@ app.post('/api/donor/ngo-requests/:id/donate', authenticate, requireRole('donor'
     }
     // The donation uses the same unit as the NGO request it is pledged to.
     const donationResult = await client.query(
-      `INSERT INTO donations (donor_id, item_name, category, quantity, unit, item_condition, pickup_address, pickup_date)
-       VALUES ($1,$2,$3,$4,$5,'Good',$6,$7)
+      `INSERT INTO donations (donor_id, item_name, category, quantity, unit, item_condition, pickup_address, pickup_date, pickup_latitude, pickup_longitude)
+       VALUES ($1,$2,$3,$4,$5,'Good',$6,$7,$8,$9)
        RETURNING id, item_name AS "itemName", category AS type, quantity, unit, item_condition AS condition,
-                 pickup_address AS "pickupAddress", TO_CHAR(pickup_date, 'YYYY-MM-DD') AS "pickupDate", status, created_at AS "createdAt"`,
-      [req.auth!.id, request.item_name, request.category, data.quantity, request.unit, data.pickupAddress, data.pickupDate]
+                 pickup_address AS "pickupAddress", pickup_latitude AS "pickupLatitude", pickup_longitude AS "pickupLongitude", TO_CHAR(pickup_date, 'YYYY-MM-DD') AS "pickupDate", status, created_at AS "createdAt"`,
+      [req.auth!.id, request.item_name, request.category, data.quantity, request.unit, data.pickupAddress, data.pickupDate, data.pickupLatitude ?? null, data.pickupLongitude ?? null]
     );
     const donation = donationResult.rows[0];
     await client.query(
@@ -880,14 +1361,15 @@ app.post('/api/donor/ngo-requests/:id/donate', authenticate, requireRole('donor'
     // Fulfilled quantity is counted only after that confirmation.
     await client.query(
       `INSERT INTO pickup_schedules
-         (donation_id, request_id, donor_id, ngo_id, pickup_address, pickup_date, pickup_time, note)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,NULL)
+         (donation_id, request_id, donor_id, ngo_id, pickup_address, pickup_latitude, pickup_longitude, pickup_date, pickup_time, note)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL)
        ON CONFLICT (donation_id, request_id) DO UPDATE SET
          pickup_address = EXCLUDED.pickup_address,
-         pickup_date = EXCLUDED.pickup_date,
-         pickup_time = EXCLUDED.pickup_time,
+         pickup_latitude = EXCLUDED.pickup_latitude, pickup_longitude = EXCLUDED.pickup_longitude,
+         pickup_date = EXCLUDED.pickup_date, pickup_time = EXCLUDED.pickup_time,
          status = 'Pending', ngo_response_note = NULL, responded_at = NULL, updated_at = NOW()`,
-      [donation.id, request.id, req.auth!.id, request.ngo_id, data.pickupAddress, data.pickupDate, data.pickupTime]
+      [donation.id, request.id, req.auth!.id, request.ngo_id, data.pickupAddress,
+       data.pickupLatitude ?? null, data.pickupLongitude ?? null, data.pickupDate, data.pickupTime]
     );
     await syncRequestStatus(client, request.id);
     await client.query('COMMIT');
@@ -909,9 +1391,15 @@ const scheduleSchema = z.object({
   donationId: uuidSchema,
   requestId: uuidSchema,
   pickupAddress: z.string().trim().min(5).max(300),
+  pickupLatitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  pickupLongitude: z.number().finite().min(-180).max(180).nullable().optional(),
   pickupDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format'),
   pickupTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM time format'),
   note: z.string().trim().max(200).optional().default(''),
+}).superRefine((value, ctx) => {
+  const hasLatitude = value.pickupLatitude !== undefined && value.pickupLatitude !== null;
+  const hasLongitude = value.pickupLongitude !== undefined && value.pickupLongitude !== null;
+  if (hasLatitude !== hasLongitude) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Pickup latitude and longitude must be provided together.' });
 });
 
 app.post('/api/donor/matches/schedule', authenticate, requireRole('donor'), async (req: AuthedRequest, res, next) => {
@@ -952,16 +1440,20 @@ app.post('/api/donor/matches/schedule', authenticate, requireRole('donor'), asyn
     }
 
     const saved = await client.query(
-      `INSERT INTO pickup_schedules (donation_id, request_id, donor_id, ngo_id, pickup_address, pickup_date, pickup_time, note)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      `INSERT INTO pickup_schedules
+         (donation_id, request_id, donor_id, ngo_id, pickup_address, pickup_latitude, pickup_longitude, pickup_date, pickup_time, note)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        ON CONFLICT (donation_id, request_id) DO UPDATE SET
-         pickup_address = EXCLUDED.pickup_address, pickup_date = EXCLUDED.pickup_date,
-         pickup_time = EXCLUDED.pickup_time, note = EXCLUDED.note,
+         pickup_address = EXCLUDED.pickup_address,
+         pickup_latitude = EXCLUDED.pickup_latitude, pickup_longitude = EXCLUDED.pickup_longitude,
+         pickup_date = EXCLUDED.pickup_date, pickup_time = EXCLUDED.pickup_time, note = EXCLUDED.note,
          status = 'Pending', ngo_response_note = NULL, responded_at = NULL, updated_at = NOW()
        RETURNING id, request_id AS "requestId", pickup_address AS "pickupAddress",
+                 pickup_latitude AS "pickupLatitude", pickup_longitude AS "pickupLongitude",
                  TO_CHAR(pickup_date, 'YYYY-MM-DD') AS "pickupDate", TO_CHAR(pickup_time, 'HH24:MI') AS "pickupTime",
                  note, status, ngo_response_note AS "ngoResponseNote", responded_at AS "respondedAt"`,
-      [data.donationId, data.requestId, req.auth!.id, request.ngo_id, data.pickupAddress, data.pickupDate, data.pickupTime, data.note || null]
+      [data.donationId, data.requestId, req.auth!.id, request.ngo_id, data.pickupAddress,
+       data.pickupLatitude ?? null, data.pickupLongitude ?? null, data.pickupDate, data.pickupTime, data.note || null]
     );
     // A previously confirmed (Scheduled) donation goes back to waiting for the NGO's new answer.
     if (donation.status === 'Scheduled') {
@@ -1129,6 +1621,37 @@ app.delete('/api/ngo/requests/:id', authenticate, requireRole('ngo'), async (req
   } finally { client.release(); }
 });
 
+// NGO base location: manually entered by the NGO and used for nearby matching.
+const ngoLocationSchema = z.object({
+  address: z.string().trim().min(5).max(300),
+  latitude: z.number().finite().min(-90).max(90),
+  longitude: z.number().finite().min(-180).max(180),
+});
+app.get('/api/ngo/location', authenticate, requireRole('ngo'), async (req: AuthedRequest, res, next) => {
+  try {
+    const result = await pool.query(
+      `SELECT address, location_latitude AS latitude, location_longitude AS longitude
+       FROM users WHERE id = $1 AND role = 'ngo'`, [req.auth!.id]
+    );
+    return res.json({ location: result.rows[0] || null });
+  } catch (error) { next(error); }
+});
+app.put('/api/ngo/location', authenticate, requireRole('ngo'), async (req: AuthedRequest, res, next) => {
+  try {
+    const parsed = ngoLocationSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ message: 'Enter a valid NGO address and map coordinates.', errors: parsed.error.flatten().fieldErrors });
+    const { address, latitude, longitude } = parsed.data;
+    const result = await pool.query(
+      `UPDATE users SET address = $2, location_latitude = $3, location_longitude = $4
+       WHERE id = $1 AND role = 'ngo'
+       RETURNING address, location_latitude AS latitude, location_longitude AS longitude`,
+      [req.auth!.id, address, latitude, longitude]
+    );
+    if (!result.rows[0]) return res.status(404).json({ message: 'NGO account not found.' });
+    return res.json({ message: 'NGO location saved successfully.', location: result.rows[0] });
+  } catch (error) { next(error); }
+});
+
 // Donations that matter to this NGO:
 //  (a) donations pledged directly against one of this NGO's requests (any status except Rejected), and
 //  (b) open donor donations (Pending/Approved/Scheduled) whose category matches an active request of this NGO
@@ -1141,6 +1664,7 @@ app.get('/api/ngo/matched-donations', authenticate, requireRole('ngo'), async (r
     const result = await pool.query(
       `SELECT d.id, d.item_name AS "itemName", d.category, d.quantity, d.unit,
               d.item_condition AS condition, d.pickup_address AS "pickupAddress",
+              d.pickup_latitude AS "pickupLatitude", d.pickup_longitude AS "pickupLongitude",
               TO_CHAR(d.pickup_date, 'YYYY-MM-DD') AS "pickupDate", d.status,
               d.created_at AS "createdAt",
               CASE WHEN mine.request_id IS NOT NULL THEN 'pledged' ELSE 'category' END AS "matchType",
@@ -1148,6 +1672,9 @@ app.get('/api/ngo/matched-donations', authenticate, requireRole('ngo'), async (r
               COALESCE(mine.request_id, sch.request_id) AS "requestId",
               sch.id AS "scheduleId", sch.request_id AS "scheduleRequestId",
               sch.pickup_address AS "schedulePickupAddress",
+              sch.ngo_pickup_location_address AS "ngoPickupLocationAddress",
+              sch.ngo_pickup_location_latitude AS "ngoPickupLocationLatitude",
+              sch.ngo_pickup_location_longitude AS "ngoPickupLocationLongitude",
               TO_CHAR(sch.pickup_date, 'YYYY-MM-DD') AS "schedulePickupDate",
               TO_CHAR(sch.pickup_time, 'HH24:MI') AS "schedulePickupTime",
               sch.note AS "scheduleNote", sch.status AS "scheduleStatus",
@@ -1224,6 +1751,13 @@ app.get('/api/ngo/pickup-requests', authenticate, requireRole('ngo'), async (req
 const pickupResponseSchema = z.object({
   action: z.enum(['confirm', 'reject']),
   note: z.string().trim().max(300).optional().default(''),
+  ngoPickupLocationAddress: z.string().trim().min(5).max(300).optional(),
+  ngoPickupLocationLatitude: z.number().finite().min(-90).max(90).optional(),
+  ngoPickupLocationLongitude: z.number().finite().min(-180).max(180).optional(),
+}).superRefine((value, ctx) => {
+  if (value.action === 'confirm' && (!value.ngoPickupLocationAddress || value.ngoPickupLocationLatitude === undefined || value.ngoPickupLocationLongitude === undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A valid NGO pickup address and map coordinates are required to confirm.' });
+  }
 });
 
 app.patch('/api/ngo/pickup-requests/:id/respond', authenticate, requireRole('ngo'), async (req: AuthedRequest, res, next) => {
@@ -1232,7 +1766,7 @@ app.patch('/api/ngo/pickup-requests/:id/respond', authenticate, requireRole('ngo
     if (!uuidSchema.safeParse(req.params.id).success) return res.status(404).json({ message: 'Pickup request not found.' });
     const parsed = pickupResponseSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: 'Action must be confirm or reject.' });
-    const { action, note } = parsed.data;
+    const { action, note, ngoPickupLocationAddress, ngoPickupLocationLatitude, ngoPickupLocationLongitude } = parsed.data;
 
     await client.query('BEGIN');
     const found = await client.query(
@@ -1249,10 +1783,18 @@ app.patch('/api/ngo/pickup-requests/:id/respond', authenticate, requireRole('ngo
 
     const newStatus = action === 'confirm' ? 'Confirmed' : 'Rejected';
     const updated = await client.query(
-      `UPDATE pickup_schedules SET status = $2, ngo_response_note = $3, responded_at = NOW(), updated_at = NOW()
-       WHERE id = $1
-       RETURNING id, status, ngo_response_note AS "responseNote", responded_at AS "respondedAt"`,
-      [schedule.id, newStatus, note || null]
+      `UPDATE pickup_schedules
+          SET status = $2, ngo_response_note = $3, responded_at = NOW(),
+              ngo_pickup_location_address = CASE WHEN $2 = 'Confirmed' THEN $4 ELSE ngo_pickup_location_address END,
+              ngo_pickup_location_latitude = CASE WHEN $2 = 'Confirmed' THEN $5 ELSE ngo_pickup_location_latitude END,
+              ngo_pickup_location_longitude = CASE WHEN $2 = 'Confirmed' THEN $6 ELSE ngo_pickup_location_longitude END,
+              updated_at = NOW()
+        WHERE id = $1
+        RETURNING id, status, ngo_response_note AS "responseNote", responded_at AS "respondedAt",
+                  ngo_pickup_location_address AS "ngoPickupLocationAddress",
+                  ngo_pickup_location_latitude AS "ngoPickupLocationLatitude",
+                  ngo_pickup_location_longitude AS "ngoPickupLocationLongitude"`,
+      [schedule.id, newStatus, note || null, ngoPickupLocationAddress || null, ngoPickupLocationLatitude ?? null, ngoPickupLocationLongitude ?? null]
     );
     if (action === 'confirm') {
       await client.query(
@@ -1410,6 +1952,7 @@ app.patch('/api/admin/accounts/:id/active', authenticate, requireRole('admin'), 
   try {
     const parsed = z.object({ active: z.boolean() }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: 'Active must be true or false.' });
+    if (!uuidSchema.safeParse(req.params.id).success) return res.status(404).json({ message: 'Donor or NGO account not found.' });
 
     const result = await pool.query(
       `UPDATE users
@@ -1437,6 +1980,7 @@ app.patch('/api/admin/accounts/:id/approval', authenticate, requireRole('admin')
   try {
     const parsed = z.object({ status: z.enum(['approved', 'rejected']) }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: 'Status must be approved or rejected.' });
+    if (!uuidSchema.safeParse(req.params.id).success) return res.status(404).json({ message: 'Pending donor or NGO registration not found.' });
 
     const result = await pool.query(
       `UPDATE users
@@ -1478,6 +2022,7 @@ app.patch('/api/admin/donors/:id/approval', authenticate, requireRole('admin'), 
   try {
     const parsed = z.object({ status: z.enum(['approved', 'rejected']) }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: 'Status must be approved or rejected.' });
+    if (!uuidSchema.safeParse(req.params.id).success) return res.status(404).json({ message: 'Pending donor account not found.' });
     const result = await pool.query(
       `UPDATE users SET approval_status = $1, updated_at = NOW()
        WHERE id = $2 AND role = 'donor' AND approval_status = 'pending'
@@ -1490,8 +2035,29 @@ app.patch('/api/admin/donors/:id/approval', authenticate, requireRole('admin'), 
   } catch (error) { next(error); }
 });
 
-app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('API error:', error?.message || error);
+app.use((error: any, req: Request, res: Response, _next: NextFunction) => {
+  const errorCode = String(error?.code || '');
+  const errorMessage = String(error?.message || error || 'Unknown error');
+
+  // Keep enough context to identify which NGO dashboard request triggered a
+  // database/network failure, without logging request bodies or credentials.
+  console.error('API error:', {
+    method: req.method,
+    path: req.path,
+    code: errorCode || undefined,
+    hostname: error?.hostname || undefined,
+    syscall: error?.syscall || undefined,
+    message: errorMessage,
+  });
+
+  // DNS/network failures are temporary infrastructure errors, not validation
+  // or application errors. Return 503 so the frontend can show a retry message.
+  if (['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET'].includes(errorCode)) {
+    return res.status(503).json({
+      message: 'Database connection is temporarily unavailable. Please retry in a few moments.',
+      code: errorCode,
+    });
+  }
 
   // Image upload bigger than the 8 MB scan limit.
   if (error?.type === 'entity.too.large') {
@@ -1507,15 +2073,27 @@ app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 // Do not start listening until required schema setup succeeds.
+// A temporary network/DNS problem (ENOTFOUND, timeout...) is retried up to 6 times before giving up.
 // app.listen(port) with no host listens on both IPv4 and IPv6, so http://localhost:4000 works everywhere.
-initializeDatabase()
-  .then(() => {
-    app.listen(port, () => {
-      console.log(`AI-Bridge auth API listening on http://localhost:${port}`);
-      void repairRequestQuantities();
-    });
-  })
-  .catch((error) => {
-    console.error('Database initialization failed. API server was not started:', error?.message || error);
-    process.exit(1);
+async function startServer(): Promise<void> {
+  const transient = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET'];
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    try {
+      await initializeDatabase();
+      break;
+    } catch (error: any) {
+      const retryable = transient.includes(String(error?.code || ''));
+      if (!retryable || attempt === 6) {
+        console.error('Database initialization failed. API server was not started:', error?.message || error);
+        process.exit(1);
+      }
+      console.warn(`Database not reachable (${error?.code}), retrying in ${attempt * 2}s (attempt ${attempt}/6)...`);
+      await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+    }
+  }
+  app.listen(port, () => {
+    console.log(`AI-Bridge auth API listening on http://localhost:${port}`);
+    void repairRequestQuantities();
   });
+}
+void startServer();

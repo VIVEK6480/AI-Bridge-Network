@@ -16,6 +16,467 @@ type InputMode = 'manual' | 'upload' | 'camera' | 'speech';
 
 const API_BASE = ((import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || 'http://localhost:4000').replace(/\/+$/, '');
 
+type GeoPoint = { latitude: number; longitude: number; label: string; detail?: string };
+type LatLng = { latitude: number; longitude: number };
+
+type AddressHit = { address: string; latitude: number; longitude: number };
+
+// ---------------------------------------------------------------------------
+// LIVE LOCATION (fast + accurate)
+//
+// Old behaviour: it waited up to 30 seconds for a 75 m GPS fix. A laptop/desktop has no GPS chip and
+// usually reports about 50-150 m, so it always waited the full 30 seconds.
+//
+// New behaviour:
+//   1. The FIRST usable fix is shown on the map immediately and its address is looked up right away
+//      (about 1-2 seconds in total).
+//   2. The browser keeps refining in the background. A clearly better fix (25% more accurate)
+//      updates the map pin and the address again.
+//   3. It finishes as soon as ONE of these happens:
+//        - accuracy is 40 m or better (real GPS lock),
+//        - the accuracy has not improved for 2 seconds (and it is 300 m or better),
+//        - 15 seconds have passed (best fix is used if it is 300 m or better, otherwise a clear error).
+// ---------------------------------------------------------------------------
+type LiveFix = { latitude: number; longitude: number; accuracy: number; address: string; final: boolean };
+
+const reverseCache = new Map<string, string>();
+
+// Coordinates -> readable address through OUR backend (the backend is also cached and races providers).
+async function reverseAddress(latitude: number, longitude: number, timeoutMs = 6000): Promise<string> {
+  const key = `${latitude.toFixed(5)},${longitude.toFixed(5)}`;
+  const hit = reverseCache.get(key);
+  if (hit) return hit;
+  const response = await fetch(`${API_BASE}/api/geocode/reverse?lat=${latitude.toFixed(6)}&lon=${longitude.toFixed(6)}`, {
+    credentials: 'include', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error('Address lookup failed');
+  const data = await response.json();
+  const label = featureLabel(data?.features?.[0]);
+  if (!label) throw new Error('No readable address found');
+  reverseCache.set(key, label);
+  if (reverseCache.size > 100) reverseCache.delete(reverseCache.keys().next().value as string);
+  return label;
+}
+
+function metersBetween(aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const dLat = (bLat - aLat) * 111320;
+  const dLon = (bLon - aLon) * 111320 * Math.cos(((aLat + bLat) / 2) * Math.PI / 180);
+  return Math.sqrt(dLat * dLat + dLon * dLon);
+}
+
+// onUpdate is called while the location is still being refined (final = false), then once more with final = true.
+// A fix with an empty address means "the pin moved, the address is still loading".
+function resolveLiveLocation(onUpdate: (fix: LiveFix) => void): Promise<LiveFix> {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) { reject(new Error('This browser does not support location access.')); return; }
+    const GOOD_ENOUGH_M = 40;   // real GPS lock: stop immediately
+    const ACCEPT_M = 300;       // worst accuracy we are willing to save
+    const SHOW_M = 1500;        // do not even show a pin that is worse than this
+    const SETTLE_MS = 2000;     // stop when accuracy has not improved for this long
+    const MAX_MS = 15000;       // absolute limit
+
+    let watchId: number | null = null;
+    let best: GeolocationPosition | null = null;
+    let settled = false;
+    let lookupBusy = false;
+    let lookupQueued = false;
+    let latest: LiveFix | null = null; // last fix that already has an address
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let maxTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const stop = () => {
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      clearTimeout(settleTimer);
+      clearTimeout(maxTimer);
+    };
+
+    const tooCoarse = (accuracy: number) => new Error(
+      `The best GPS reading is still ±${Math.round(accuracy)} metres. Move outdoors, enable precise location, and try again. You can also select your exact address from suggestions.`
+    );
+
+    const finish = async () => {
+      if (settled) return;
+      settled = true;
+      stop();
+      if (!best) { reject(new Error('GPS did not return a location. Enable device location services and browser permission, then try again.')); return; }
+      const { latitude, longitude, accuracy } = best.coords;
+      if (accuracy > ACCEPT_M) { reject(tooCoarse(accuracy)); return; }
+      // Reuse the address we already have when it belongs to (almost) the same spot, so finishing costs no extra wait.
+      let address = latest && metersBetween(latest.latitude, latest.longitude, latitude, longitude) < 30 ? latest.address : '';
+      if (!address) { try { address = await reverseAddress(latitude, longitude); } catch { address = ''; } }
+      const fix: LiveFix = { latitude, longitude, accuracy, address, final: true };
+      onUpdate(fix);
+      resolve(fix);
+    };
+
+    // Address lookups run one at a time; if a better fix arrives meanwhile, the newest one is looked up next.
+    const lookup = async (position: GeolocationPosition) => {
+      if (lookupBusy) { lookupQueued = true; return; }
+      lookupBusy = true;
+      const { latitude, longitude, accuracy } = position.coords;
+      try {
+        const address = await reverseAddress(latitude, longitude);
+        if (!settled) { latest = { latitude, longitude, accuracy, address, final: false }; onUpdate(latest); }
+      } catch { /* the final step falls back to the coordinates */ }
+      finally {
+        lookupBusy = false;
+        if (lookupQueued && !settled && best) { lookupQueued = false; void lookup(best); }
+      }
+    };
+
+    maxTimer = setTimeout(() => { void finish(); }, MAX_MS);
+
+    try {
+      watchId = navigator.geolocation.watchPosition(position => {
+        if (settled) return;
+        const { latitude, longitude, accuracy } = position.coords;
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || !Number.isFinite(accuracy) || accuracy <= 0) return;
+        if (best && accuracy >= best.coords.accuracy) return; // not better: ignore
+        const improvedALot = !best || accuracy < best.coords.accuracy * 0.75;
+        best = position;
+        if (accuracy <= SHOW_M && improvedALot) {
+          onUpdate({ latitude, longitude, accuracy, address: '', final: false }); // move the pin right now
+          void lookup(position);                                                   // and fetch its address right now
+        }
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => { if (best && best.coords.accuracy <= ACCEPT_M) void finish(); }, SETTLE_MS);
+        if (accuracy <= GOOD_ENOUGH_M) void finish();
+      }, error => {
+        if (settled) return;
+        if (error.code === 1) {
+          settled = true; stop();
+          reject(new Error('Location permission denied. Allow precise location access for this site in Chrome settings.'));
+          return;
+        }
+        if (best && best.coords.accuracy <= ACCEPT_M) { void finish(); return; }
+        settled = true; stop();
+        reject(new Error(error.code === 2
+          ? 'Your device could not determine its location. Turn on Windows/device Location Services and try outdoors.'
+          : 'GPS timed out. Keep this page open, enable device location services, and try again.'));
+      }, { enableHighAccuracy: true, maximumAge: 0, timeout: MAX_MS });
+    } catch {
+      settled = true; stop();
+      reject(new Error('Could not start GPS. Check browser location permissions.'));
+    }
+  });
+}
+
+declare global { interface Window { L?: any; __aibridgeLeafletPromise?: Promise<any>; } }
+async function loadLeaflet(): Promise<any> {
+  if (window.L) return window.L;
+  if (!window.__aibridgeLeafletPromise) {
+    window.__aibridgeLeafletPromise = new Promise((resolve, reject) => {
+      if (!document.querySelector('link[data-aibridge-leaflet]')) {
+        const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'; link.dataset.aibridgeLeaflet = '1'; document.head.appendChild(link);
+      }
+      const existing = document.querySelector('script[data-aibridge-leaflet]') as HTMLScriptElement | null;
+      if (existing) { existing.addEventListener('load', () => resolve(window.L)); existing.addEventListener('error', reject); if (window.L) resolve(window.L); return; }
+      const script = document.createElement('script'); script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'; script.async = true; script.dataset.aibridgeLeaflet = '1';
+      script.onload = () => window.L ? resolve(window.L) : reject(new Error('Map library could not be initialized.'));
+      script.onerror = () => reject(new Error('Map library could not be loaded.')); document.head.appendChild(script);
+    });
+  }
+  return window.__aibridgeLeafletPromise;
+}
+function GeoMap({ center, markers, height = 300, centerLabel = 'Map center' }: { center: { latitude: number; longitude: number }; markers: GeoPoint[]; height?: number; centerLabel?: string }) {
+  const host = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    let map: any = null; let disposed = false;
+    loadLeaflet().then((L) => {
+      if (disposed || !host.current) return;
+      map = L.map(host.current, { scrollWheelZoom: false }).setView([center.latitude, center.longitude], 11);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+      const all = [{ latitude: center.latitude, longitude: center.longitude, label: centerLabel, detail: 'Reference location' }, ...markers];
+      const bounds: any[] = [];
+      all.forEach((p, i) => {
+        if (!Number.isFinite(Number(p.latitude)) || !Number.isFinite(Number(p.longitude))) return;
+        const point = [Number(p.latitude), Number(p.longitude)]; bounds.push(point);
+        const marker = L.marker(point).addTo(map);
+        marker.bindPopup(`<strong>${String(p.label).replace(/[<>&]/g, '')}</strong>${p.detail ? `<br/>${String(p.detail).replace(/[<>&]/g, '')}` : ''}`);
+      });
+      if (bounds.length > 1) map.fitBounds(bounds, { padding: [28, 28], maxZoom: 13 });
+    }).catch(() => { if (host.current) host.current.innerHTML = '<div style="padding:24px;text-align:center;color:#64748b;font-size:12px">Map could not be loaded. Check your internet connection.</div>'; });
+    return () => { disposed = true; if (map) map.remove(); };
+  }, [center.latitude, center.longitude, JSON.stringify(markers)]);
+  return <div ref={host} style={{ height, width: '100%', zIndex: 0 }} className="rounded-xl bg-slate-100" aria-label="Location map" />;
+}
+
+// ---------------------------------------------------------------------------
+// Address search. Every address field in this dashboard talks to OUR backend (/api/geocode/*), which
+// caches results, falls back between free providers and ranks nearby places first. The browser never
+// calls a map provider directly anymore (that was slow and often blocked).
+// ---------------------------------------------------------------------------
+const addressSearchCache = new Map<string, any[]>();
+
+function featureLabel(f: any): string {
+  const p = f?.properties || {};
+  if (p.label) return String(p.label);
+  return [p.name, p.street, p.suburb || p.district, p.city || p.town || p.village, p.state, p.postcode, p.country]
+    .filter((v, i, a) => v && a.indexOf(v) === i).join(', ');
+}
+
+async function searchAddresses(query: string, bias: LatLng | null, signal: AbortSignal): Promise<any[]> {
+  const q = query.trim().replace(/\s+/g, ' ');
+  const biasQuery = bias ? `&lat=${bias.latitude.toFixed(4)}&lon=${bias.longitude.toFixed(4)}` : '';
+  // The cache key rounds the bias (about 11 km) so nearby searches share results.
+  const key = `${q.toLowerCase()}|${bias ? `${bias.latitude.toFixed(1)},${bias.longitude.toFixed(1)}` : '-'}`;
+  const hit = addressSearchCache.get(key);
+  if (hit) return hit;
+  const response = await fetch(`${API_BASE}/api/geocode/search?q=${encodeURIComponent(q)}${biasQuery}`, {
+    credentials: 'include', headers: { Accept: 'application/json' }, signal,
+  });
+  if (!response.ok) throw new Error('Address search unavailable');
+  const data = await response.json();
+  const results = (Array.isArray(data?.features) ? data.features : []).filter((f: any) =>
+    Array.isArray(f?.geometry?.coordinates) &&
+    Number.isFinite(Number(f.geometry.coordinates[0])) && Number.isFinite(Number(f.geometry.coordinates[1])));
+  if (results.length) {
+    addressSearchCache.set(key, results);
+    if (addressSearchCache.size > 200) addressSearchCache.delete(addressSearchCache.keys().next().value as string);
+  }
+  return results;
+}
+
+// A text field with live address suggestions (like Google Maps): 250 ms debounce, old requests are
+// cancelled, results are cached, arrow keys + Enter + Esc work, and the dropdown closes on selection.
+// Suggestions are searched only while the user is typing (not when the address is filled in by code,
+// for example by the live-location button), which saves useless requests.
+function AddressAutocomplete({ value, onChange, onSelect, bias, placeholder, required, minLength = 5, maxLength = 300, hint }: {
+  value: string;
+  onChange: (value: string) => void;
+  onSelect: (hit: AddressHit) => void;
+  bias?: LatLng | null;
+  placeholder?: string;
+  required?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  hint?: React.ReactNode;
+}) {
+  const [items, setItems] = useState<any[]>([]);
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [active, setActive] = useState(-1);
+  const abortRef = useRef<AbortController | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipValueRef = useRef<string | null>(null); // the address we just filled in: do not search for it again
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const biasRef = useRef<LatLng | null>(bias || null);
+  biasRef.current = bias || null;
+  const openRef = useRef(false);
+  openRef.current = open;
+
+  useEffect(() => {
+    if (skipValueRef.current !== null) {
+      const same = value === skipValueRef.current;
+      skipValueRef.current = null;
+      if (same) return;
+    }
+    if (timerRef.current) clearTimeout(timerRef.current);
+    const q = value.trim();
+    // Address changed by code (live location, edit form opening...): no search needed.
+    if (!openRef.current || q.length < 3) {
+      abortRef.current?.abort();
+      setItems([]); setLoading(false); setFailed(false); setActive(-1);
+      return;
+    }
+    setLoading(true);
+    timerRef.current = setTimeout(async () => {
+      abortRef.current?.abort(); // a newer search replaces the older one
+      const controller = new AbortController();
+      abortRef.current = controller;
+      let timedOut = false;
+      const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, 6000);
+      try {
+        const results = await searchAddresses(q, biasRef.current, controller.signal);
+        if (controller.signal.aborted) return;
+        setItems(results); setFailed(false); setActive(-1);
+      } catch {
+        if (!controller.signal.aborted || timedOut) { setItems([]); setFailed(true); }
+      } finally {
+        window.clearTimeout(timeout);
+        if (abortRef.current === controller) { abortRef.current = null; setLoading(false); }
+      }
+    }, 250);
+    return () => { if (timerRef.current) clearTimeout(timerRef.current); };
+  }, [value]);
+
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
+
+  // Close the dropdown when the user clicks somewhere else.
+  useEffect(() => {
+    const onDown = (event: MouseEvent) => { if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) setOpen(false); };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, []);
+
+  function choose(feature: any) {
+    const [longitude, latitude] = feature.geometry.coordinates.map(Number);
+    const address = (featureLabel(feature) || value).slice(0, maxLength);
+    skipValueRef.current = address;
+    abortRef.current?.abort();
+    setOpen(false); setItems([]); setActive(-1); setLoading(false); setFailed(false);
+    onSelect({ address, latitude, longitude });
+  }
+
+  function onKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Escape') { setOpen(false); return; }
+    if (!open || items.length === 0) return;
+    if (event.key === 'ArrowDown') { event.preventDefault(); setActive(i => (i + 1) % items.length); }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); setActive(i => (i <= 0 ? items.length - 1 : i - 1)); }
+    else if (event.key === 'Enter') { event.preventDefault(); choose(items[active >= 0 ? active : 0]); }
+  }
+
+  const showBox = open && value.trim().length >= 3;
+  return <div ref={wrapRef} className="relative z-20">
+    <input
+      value={value}
+      onChange={e => { onChange(e.target.value); setOpen(true); }}
+      onFocus={() => setOpen(true)}
+      onKeyDown={onKeyDown}
+      placeholder={placeholder}
+      required={required}
+      minLength={minLength}
+      maxLength={maxLength}
+      autoComplete="off"
+      role="combobox"
+      aria-expanded={showBox}
+      aria-autocomplete="list"
+      className="field"
+    />
+    {showBox && <div role="listbox" className="absolute left-0 right-0 top-full z-[2000] mt-1 max-h-72 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-2xl">
+      {items.map((f, i) => {
+        const label = featureLabel(f);
+        const title = String(f.properties?.name || label.split(',')[0] || 'Selected location');
+        const rest = label.startsWith(title) ? label.slice(title.length).replace(/^,\s*/, '') : label;
+        return <button type="button" role="option" aria-selected={i === active} key={`${f.geometry.coordinates.join(',')}:${i}`}
+          onMouseDown={e => e.preventDefault()} onClick={() => choose(f)} onMouseEnter={() => setActive(i)}
+          className={`flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left ${i === active ? 'bg-orange-50' : 'hover:bg-orange-50'}`}>
+          <MapPin size={15} className="mt-0.5 shrink-0 text-[#F26B1D]" />
+          <span className="min-w-0 flex-1"><b className="block truncate text-[13px]">{title}</b>{rest && <span className="block truncate text-[11px] text-[#5B6779]">{rest}</span>}</span>
+        </button>;
+      })}
+      {loading && items.length === 0 && <p className="px-3 py-2.5 text-xs text-slate-500">Searching addresses…</p>}
+      {loading && items.length > 0 && <p className="px-3 py-1 text-[10px] text-slate-400">Updating suggestions…</p>}
+      {!loading && failed && <p className="px-3 py-2.5 text-xs text-amber-700">Address search is busy right now. Keep typing, or place the pin on the map.</p>}
+      {!loading && !failed && items.length === 0 && <p className="px-3 py-2.5 text-xs text-slate-500">No match yet. Add your area, city and PIN code.</p>}
+    </div>}
+    {hint}
+  </div>;
+}
+
+function PickupLocationPicker({ address, onAddressChange, point, onPointChange }: {
+  address: string;
+  onAddressChange: (value: string) => void;
+  point: { latitude: number; longitude: number } | null;
+  onPointChange: (value: { latitude: number; longitude: number } | null) => void;
+}) {
+  const [locating, setLocating] = useState(false);
+  const [mapError, setMapError] = useState('');
+  const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
+  // The map preview follows the exact coordinates selected from autocomplete or GPS.
+  // Google Maps Embed provides the same familiar map appearance as the supplied reference image.
+  const mapQuery = point
+    ? `${point.latitude},${point.longitude}`
+    : address.trim() || 'India';
+  const mapZoom = point ? 16 : address.trim() ? 14 : 5;
+  const mapSrc = `https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&z=${mapZoom}&output=embed`;
+
+  function handleSelect(hit: AddressHit) {
+    setMapError('');
+    onAddressChange(hit.address);
+    onPointChange({ latitude: hit.latitude, longitude: hit.longitude });
+    setGpsAccuracy(null);
+  }
+
+  async function useLiveLocation() {
+    if (locating) return;
+    if (!navigator.geolocation) { setMapError('This browser does not support location access.'); return; }
+    setLocating(true); setMapError('');
+    try {
+      // The pin and the address are filled in as soon as the first fix arrives, then refined if a better fix comes.
+      await resolveLiveLocation(fix => {
+        onPointChange({ latitude: fix.latitude, longitude: fix.longitude });
+        setGpsAccuracy(fix.accuracy);
+        if (fix.address) onAddressChange(fix.address);
+        else if (fix.final) onAddressChange(`${fix.latitude.toFixed(6)}, ${fix.longitude.toFixed(6)}`);
+      });
+    } catch (error) {
+      setMapError(error instanceof Error ? error.message : 'Could not detect an accurate GPS location.');
+    } finally {
+      setLocating(false);
+    }
+  }
+
+  return <div className="relative z-10 space-y-3">
+    <div>
+      <label className="mb-1.5 block text-xs font-semibold">Pickup address</label>
+      <AddressAutocomplete
+        value={address}
+        onChange={v => { onAddressChange(v); onPointChange(null); }}
+        onSelect={handleSelect}
+        bias={point}
+        placeholder="Start typing: area, street, landmark, city or PIN code"
+        hint={<p className="mt-1 text-[10px] text-[#5B6779]">Select an address from the suggestions or use your current GPS location. The map preview updates to the selected location.</p>}
+      />
+    </div>
+    <div className="flex flex-wrap items-center gap-2">
+      <button type="button" onClick={useLiveLocation} disabled={locating} className="inline-flex items-center gap-2 rounded-lg bg-[#F26B1D] px-3 py-2 text-xs font-bold text-white disabled:opacity-60"><MapPin size={14}/>{locating ? 'Detecting location…' : 'Use live location'}</button>
+      {locating && gpsAccuracy !== null && <span className="text-[11px] text-[#5B6779]">Found you (±{Math.round(gpsAccuracy)} m), improving accuracy…</span>}
+    </div>
+    <div className="relative z-0 isolate h-72 w-full overflow-hidden rounded-xl border border-[#D9DFE7] bg-[#E8EEF2]" aria-label="Selected pickup location map">
+      <iframe
+        key={mapSrc}
+        title="Donor pickup location map"
+        src={mapSrc}
+        width="100%"
+        height="100%"
+        style={{ border: 0, display: 'block' }}
+        loading="lazy"
+        referrerPolicy="no-referrer-when-downgrade"
+        allowFullScreen
+      />
+    </div>
+    {point && <p className="rounded-lg bg-emerald-50 px-3 py-2 text-[11px] text-emerald-800">Selected coordinates: {point.latitude.toFixed(6)}, {point.longitude.toFixed(6)}{gpsAccuracy !== null ? ` · GPS reported accuracy ±${Math.round(gpsAccuracy)} m` : ' · Address selected from map search'}</p>}
+    {mapError && <p className="text-xs text-red-600">{mapError}</p>}
+  </div>;
+}
+
+// Finds coordinates for a typed address through OUR backend (cached, with provider fallback).
+// If the full address finds nothing, the most specific part (house/flat number) is dropped and it tries again.
+async function geocodeAddress(address: string): Promise<{ latitude: number; longitude: number }> {
+  const cleanAddress = address.trim().replace(/\s+/g, ' ');
+  if (cleanAddress.length < 5) {
+    throw new Error('Enter a complete pickup address with area/locality, city and PIN code.');
+  }
+  if (/^(india|karnataka|uttarakhand|bihar|delhi|maharashtra|uttar pradesh)$/i.test(cleanAddress)) {
+    throw new Error('Address is too broad. Enter your street/area, city, state and PIN code.');
+  }
+
+  const parts = cleanAddress.split(',').map(p => p.trim()).filter(Boolean);
+  let features: any[] = [];
+  try {
+    for (let i = 0; i < Math.min(parts.length, 3); i++) {
+      const query = parts.slice(i).join(', ');
+      if (query.length < 3) break;
+      features = await searchAddresses(query, null, AbortSignal.timeout(12000));
+      if (features.length) break;
+    }
+  } catch {
+    throw new Error('Address map lookup failed. Check your internet connection and try again.');
+  }
+
+  const first = features[0];
+  if (!first) throw new Error('Address not found. Enter the complete pickup area, city, state and PIN code.');
+  const [longitude, latitude] = first.geometry.coordinates.map(Number);
+  return { latitude, longitude };
+}
+
+
 // 50 donation items (10 per group) + "Others" as the last option
 const ITEM_GROUPS: Record<string, string[]> = {
   Clothing: ['T-Shirts', 'Shirts', 'Trousers', 'Jeans', 'Sweaters', 'Jackets', 'Blankets', 'School Uniforms', 'Shoes', 'Sarees'],
@@ -103,7 +564,7 @@ font-family:'IBM Plex Sans',system-ui,sans-serif;background:var(--canvas);color:
 /* ---- Industrial donation intake console ---- */
 .dd .hazard{background:repeating-linear-gradient(-45deg,#F26B1D 0 12px,#0E1726 12px 24px)}
 .dd .hazard.moving{animation:beltmove 1.4s linear infinite}
-.dd .ind{position:relative;background:#fff;border:2px solid var(--ink);border-radius:4px;overflow:hidden}
+.dd .ind{position:relative;background:#fff;border:2px solid var(--ink);border-radius:4px;overflow:visible}
 .dd .ind.flash{animation:flash 1.4s ease-out}
 .dd .ind-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem;background:var(--ink);color:#fff;padding:.65rem 1rem;border-bottom:2px solid var(--orange)}
 .dd .ind-tag{font-size:.68rem;letter-spacing:.16em;color:#F9A66E}
@@ -172,10 +633,12 @@ export default function DonorDashboard() {
   // ---- edit donation ----
   const [editTarget, setEditTarget] = useState<any | null>(null);
   const [editForm, setEditForm] = useState({ itemName: '', customItem: '', quantity: '1', unit: 'pcs', condition: 'Good', pickupAddress: '', pickupDate: '' });
+  const [editPoint, setEditPoint] = useState<LatLng | null>(null);
   // ---- view details (id only, so the window always shows the latest data after a refresh) ----
   const [detailId, setDetailId] = useState<string | null>(null);
   const [condition, setCondition] = useState('Good');
   const [pickupAddress, setPickupAddress] = useState('');
+  const [pickupPoint, setPickupPoint] = useState<{ latitude: number; longitude: number } | null>(null);
   const [pickupDate, setPickupDate] = useState('');
   const [donations, setDonations] = useState<any[]>([]);
   const [profileName, setProfileName] = useState('');
@@ -184,6 +647,7 @@ export default function DonorDashboard() {
   const [selectedRequest, setSelectedRequest] = useState<any | null>(null);
   const [requestDonateQuantity, setRequestDonateQuantity] = useState('1');
   const [requestPickupAddress, setRequestPickupAddress] = useState('');
+  const [requestPickupPoint, setRequestPickupPoint] = useState<LatLng | null>(null);
   const [requestPickupDate, setRequestPickupDate] = useState('');
   const [requestSearch, setRequestSearch] = useState('');
   const [requestCategory, setRequestCategory] = useState('All');
@@ -209,6 +673,9 @@ export default function DonorDashboard() {
   const [matchFilter, setMatchFilter] = useState<'All' | 'To schedule' | 'Scheduled'>('All');
   const [scheduleTarget, setScheduleTarget] = useState<any | null>(null);
   const [schedAddress, setSchedAddress] = useState('');
+  const [schedPoint, setSchedPoint] = useState<LatLng | null>(null);
+  const [schedLocating, setSchedLocating] = useState(false);
+  const [schedLocationError, setSchedLocationError] = useState('');
   const [schedDate, setSchedDate] = useState('');
   const [schedTime, setSchedTime] = useState('10:00');
   const [schedNote, setSchedNote] = useState('');
@@ -219,7 +686,14 @@ export default function DonorDashboard() {
     (async () => {
       try {
         const response = await fetch(`${API_BASE}/api/auth/me`, { credentials: 'include', signal: AbortSignal.timeout(8000) });
-        if (!response.ok) throw new Error('Your session is missing or has expired. Please sign in again.');
+        if (!response.ok) {
+          // 503 = the server is running but cannot reach its database for a moment (not a sign-in problem).
+          if (response.status === 503) {
+            const info = await response.json().catch(() => ({}));
+            throw new Error(info.message || 'The server cannot reach the database right now. Please wait a moment and refresh the page.');
+          }
+          throw new Error('Your session is missing or has expired. Please sign in again.');
+        }
         const data = await response.json();
         if (data.user?.role !== 'donor') throw new Error('This dashboard is available to donor accounts only.');
         if (active) { setUser(data.user); setProfileName(data.user.displayName || ''); }
@@ -386,6 +860,7 @@ export default function DonorDashboard() {
   // The donation shown in the View details window (always the latest copy from the API).
   const detailDonation = useMemo(() => detailId ? donations.find(d => String(d.id) === String(detailId)) || null : null, [donations, detailId]);
 
+
   // ---- real analytics from donations ----
   const analytics = useMemo(() => {
     const months: { label: string; key: string; count: number; qty: number }[] = [];
@@ -429,15 +904,16 @@ export default function DonorDashboard() {
     if (requestPickupAddress.trim().length < 5 || !requestPickupDate) { setNotice({ type: 'error', text: 'Enter your pickup address and preferred pickup date.' }); return; }
     setBusy(true); setNotice(null);
     try {
+      const requestPickupCoordinates = requestPickupPoint || await geocodeAddress(requestPickupAddress.trim());
       const response = await fetch(`${API_BASE}/api/donor/ngo-requests/${encodeURIComponent(selectedRequest.id)}/donate`, {
         method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ quantity: qty, unit: getUnit(selectedRequest), pickupAddress: requestPickupAddress.trim(), pickupDate: requestPickupDate }),
+        body: JSON.stringify({ quantity: qty, unit: getUnit(selectedRequest), pickupAddress: requestPickupAddress.trim(), pickupLatitude: requestPickupCoordinates.latitude, pickupLongitude: requestPickupCoordinates.longitude, pickupDate: requestPickupDate }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.message || 'Could not submit this donation.');
       const needDonationId = data.donation?.id ?? data.id ?? data.donationId;
       if (needDonationId != null) saveUnit(`d:${needDonationId}`, getUnit(selectedRequest));
-      setSelectedRequest(null); setRequestDonateQuantity('1'); setRequestPickupAddress(''); setRequestPickupDate('');
+      setSelectedRequest(null); setRequestDonateQuantity('1'); setRequestPickupAddress(''); setRequestPickupPoint(null); setRequestPickupDate('');
       await Promise.all([loadNgoRequests(), fetchDonations(true)]);
       setNotice({ type: 'success', text: data.message || 'Donation pledged successfully. It is awaiting review.' });
     } catch (e) { setNotice({ type: 'error', text: e instanceof Error ? e.message : 'Donation could not be submitted.' }); }
@@ -448,19 +924,51 @@ export default function DonorDashboard() {
   function openSchedule(m: any) {
     setScheduleTarget(m);
     setSchedAddress(m.schedule?.pickupAddress || m.donation.pickupAddress || '');
+    const savedLat = m.schedule?.pickupLatitude ?? m.donation.pickupLatitude;
+    const savedLon = m.schedule?.pickupLongitude ?? m.donation.pickupLongitude;
+    setSchedPoint(Number.isFinite(Number(savedLat)) && Number.isFinite(Number(savedLon))
+      ? { latitude: Number(savedLat), longitude: Number(savedLon) } : null);
+    setSchedLocationError('');
     setSchedDate(m.schedule?.pickupDate || (m.donation.pickupDate ? String(m.donation.pickupDate).slice(0, 10) : ''));
     setSchedTime(m.schedule?.pickupTime || '10:00');
     setSchedNote(m.schedule?.note || '');
+  }
+
+  // Same fast live-location flow as the Donate page: pin + address appear after the first fix, then get refined.
+  async function useScheduleLiveLocation() {
+    if (schedLocating) return;
+    setSchedLocating(true);
+    setSchedLocationError('');
+    try {
+      const fix = await resolveLiveLocation(update => {
+        setSchedPoint({ latitude: update.latitude, longitude: update.longitude });
+        if (update.address) setSchedAddress(update.address);
+      });
+      if (!fix.address) {
+        setSchedAddress(`${fix.latitude.toFixed(6)}, ${fix.longitude.toFixed(6)}`);
+        setSchedLocationError('GPS coordinates were detected, but no readable address was found. Please select an address from the dropdown.');
+      } else {
+        setSchedLocationError(`Precise GPS selected (±${Math.round(fix.accuracy)} m).`);
+      }
+    } catch (error) {
+      setSchedLocationError(error instanceof Error ? error.message : 'Could not detect an accurate GPS location.');
+    } finally {
+      setSchedLocating(false);
+    }
   }
 
   async function submitSchedule(e: React.FormEvent) {
     e.preventDefault();
     if (!scheduleTarget) return;
     if (schedAddress.trim().length < 5) { setNotice({ type: 'error', text: 'Enter a pickup location of at least 5 characters (street, city, pincode).' }); return; }
+    if (!schedPoint) { setNotice({ type: 'error', text: 'Select an address from the dropdown or use Live Location so the exact pickup point can be saved.' }); return; }
     if (!schedDate || !schedTime) { setNotice({ type: 'error', text: 'Choose a pickup date and time.' }); return; }
     const payload = {
       donationId: scheduleTarget.donation.id, requestId: scheduleTarget.request.id,
-      pickupAddress: schedAddress.trim(), pickupDate: schedDate, pickupTime: schedTime, note: schedNote.trim(),
+      pickupAddress: schedAddress.trim(),
+      pickupLatitude: schedPoint?.latitude ?? null,
+      pickupLongitude: schedPoint?.longitude ?? null,
+      pickupDate: schedDate, pickupTime: schedTime, note: schedNote.trim(),
     };
     setBusy(true); setNotice(null);
     try {
@@ -494,7 +1002,7 @@ export default function DonorDashboard() {
     if (['New', 'Like new', 'Good', 'Fair'].includes(result.condition)) setCondition(result.condition);
     setQuantity(String(Math.max(1, Math.min(10000, Math.round(Number(result.quantity) || 1)))));
     setUnit(result.unit && UNITS.includes(result.unit) ? result.unit : unitFor(result.itemName));
-    if (result.pickupAddress) setPickupAddress(String(result.pickupAddress).slice(0, 300));
+    if (result.pickupAddress) { setPickupAddress(String(result.pickupAddress).slice(0, 300)); setPickupPoint(null); }
     if (result.pickupDate) setPickupDate(result.pickupDate);
   }
 
@@ -686,6 +1194,9 @@ export default function DonorDashboard() {
       pickupAddress: d.pickupAddress || '',
       pickupDate: d.pickupDate ? String(d.pickupDate).slice(0, 10) : '',
     });
+    // Keep the saved coordinates until the donor changes the address text.
+    setEditPoint(d.pickupLatitude != null && d.pickupLongitude != null && Number.isFinite(Number(d.pickupLatitude)) && Number.isFinite(Number(d.pickupLongitude))
+      ? { latitude: Number(d.pickupLatitude), longitude: Number(d.pickupLongitude) } : null);
     setEditTarget(d);
   }
 
@@ -701,11 +1212,12 @@ export default function DonorDashboard() {
     if (!editForm.pickupDate) { setNotice({ type: 'error', text: 'Choose a pickup date.' }); return; }
     setBusy(true); setNotice(null);
     try {
+      const pickupCoordinates = editPoint || await geocodeAddress(editForm.pickupAddress.trim());
       const response = await fetch(`${API_BASE}/api/donations/${encodeURIComponent(editTarget.id)}`, {
         method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           itemName: finalName, category: isOther ? 'Other' : ITEM_TO_CATEGORY[editForm.itemName], quantity: qtyNum, unit: editForm.unit,
-          condition: editForm.condition, pickupAddress: editForm.pickupAddress.trim(), pickupDate: editForm.pickupDate,
+          condition: editForm.condition, pickupAddress: editForm.pickupAddress.trim(), pickupLatitude: pickupCoordinates.latitude, pickupLongitude: pickupCoordinates.longitude, pickupDate: editForm.pickupDate,
         }),
       });
       const data = await response.json().catch(() => ({}));
@@ -747,9 +1259,10 @@ export default function DonorDashboard() {
     if (!Number.isInteger(qtyNum) || qtyNum < 1 || qtyNum > 10000) { setNotice({ type: 'error', text: 'Quantity must be a whole number between 1 and 10000.' }); return; }
     setBusy(true); setNotice(null);
     try {
+      const pickupCoordinates = pickupPoint || await geocodeAddress(pickupAddress.trim());
       const response = await fetch(`${API_BASE}/api/donations`, {
         method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ itemName: finalName, category: isOther ? 'Other' : ITEM_TO_CATEGORY[itemName], quantity: Number(quantity), unit, condition, pickupAddress: pickupAddress.trim(), pickupDate }),
+        body: JSON.stringify({ itemName: finalName, category: isOther ? 'Other' : ITEM_TO_CATEGORY[itemName], quantity: Number(quantity), unit, condition, pickupAddress: pickupAddress.trim(), pickupLatitude: pickupCoordinates.latitude, pickupLongitude: pickupCoordinates.longitude, pickupDate }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -759,7 +1272,7 @@ export default function DonorDashboard() {
       const newDonationId = data.donation?.id ?? data.id ?? data.donationId;
       if (newDonationId != null) saveUnit(`d:${newDonationId}`, unit);
       await fetchDonations(true);
-      setItemName(''); setCustomItem(''); setQuantity('1'); setUnit('pcs'); setCondition('Good'); setPickupAddress(''); setPickupDate('');
+      setItemName(''); setCustomItem(''); setQuantity('1'); setUnit('pcs'); setCondition('Good'); setPickupAddress(''); setPickupPoint(null); setPickupDate('');
       setScanResult(null); setScanPreview(null); setAiFilled(false); setSpeechTranscript(''); setScanMode('manual'); setReapplyMsg('');
       setNotice({ type: 'success', text: data.message || 'Donation saved successfully.' });
       setSection('My Donations');
@@ -1069,7 +1582,7 @@ export default function DonorDashboard() {
                   <div className="border-t border-dashed border-[#9AA5B5] pt-5">
                     <p className="mono mb-3 text-[10px] font-semibold tracking-[.16em] text-[#5B6779]">PICKUP DETAILS</p>
                     <div className="space-y-4">
-                      <div><label className="mb-1.5 block text-xs font-semibold">Pickup address</label><input value={pickupAddress} onChange={e => setPickupAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode (min 5 characters)" className="field" /></div>
+                      <div className="sm:col-span-2"><PickupLocationPicker address={pickupAddress} onAddressChange={setPickupAddress} point={pickupPoint} onPointChange={setPickupPoint} /><p className="mt-1 text-[10px] text-[#5B6779]">The selected map/live-location coordinates are saved with this donation and shared with matched NGOs.</p></div>
                       <div><label className="mb-1.5 block text-xs font-semibold">Preferred pickup date</label><input type="date" min={new Date().toISOString().slice(0, 10)} value={pickupDate} onChange={e => setPickupDate(e.target.value)} className="field" /></div>
                     </div>
                   </div>
@@ -1119,6 +1632,12 @@ export default function DonorDashboard() {
                     <div><p className="text-[#5B6779]">Pickup time</p><p className="mt-1 inline-flex items-center gap-1 font-semibold"><Clock size={12} />{fmtTime(s?.pickupTime)}</p></div>
                     <div><p className="text-[#5B6779]">Condition</p><p className="mt-1 font-semibold">{d.condition || 'Good'}</p></div>
                   </div>
+                  {s?.status === 'Confirmed' && s?.ngoPickupLocationLatitude != null && s?.ngoPickupLocationLongitude != null && Number.isFinite(Number(s.ngoPickupLocationLatitude)) && Number.isFinite(Number(s.ngoPickupLocationLongitude)) && <div className="mt-4 overflow-hidden rounded-xl border border-[#D9DFE7]">
+                    <div className="bg-[#F6F8FB] px-4 py-3"><p className="flex items-center gap-2 text-xs font-bold text-[#0E1726]"><MapPin size={14} className="text-[#0F9D8A]"/> NGO destination location</p><p className="mt-1 text-[11px] text-[#5B6779]">{s.ngoPickupLocationAddress || 'Location selected by the NGO'}</p></div>
+                    <iframe title="NGO destination location map" src={`https://maps.google.com/maps?q=${Number(s.ngoPickupLocationLatitude)},${Number(s.ngoPickupLocationLongitude)}&z=15&output=embed`} className="h-64 w-full border-0" loading="lazy" referrerPolicy="no-referrer-when-downgrade" />
+                    <div className="px-4 py-2"><a href={`https://www.google.com/maps?q=${Number(s.ngoPickupLocationLatitude)},${Number(s.ngoPickupLocationLongitude)}`} target="_blank" rel="noreferrer" className="text-xs font-semibold text-[#2F5BEA] hover:underline">Open Open NGO destination in Google Maps</a></div>
+                  </div>}
+
                   {s?.note && <p className="mt-3 text-xs text-[#5B6779]">Your note: <span className="font-semibold text-[#0E1726]">{s.note}</span></p>}
                   {s?.ngoResponseNote && <p className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800"><b>Message from NGO:</b> {s.ngoResponseNote}</p>}
 
@@ -1152,7 +1671,14 @@ export default function DonorDashboard() {
                   <label className="block text-xs font-semibold">Unit<select value={editForm.unit} onChange={e => setEditForm(f => ({ ...f, unit: e.target.value }))} className="field mt-1.5">{UNITS.map(u => <option key={u} value={u}>{u}</option>)}</select></label>
                   <label className="block text-xs font-semibold">Condition<select value={editForm.condition} onChange={e => setEditForm(f => ({ ...f, condition: e.target.value }))} className="field mt-1.5"><option>New</option><option>Like new</option><option>Good</option><option>Fair</option></select></label>
                 </div>
-                <label className="block text-xs font-semibold">Pickup address<input value={editForm.pickupAddress} onChange={e => setEditForm(f => ({ ...f, pickupAddress: e.target.value }))} minLength={5} maxLength={300} className="field mt-1.5" required /></label>
+                <div>
+                  <PickupLocationPicker
+                    address={editForm.pickupAddress}
+                    onAddressChange={value => setEditForm(f => ({ ...f, pickupAddress: value }))}
+                    point={editPoint}
+                    onPointChange={setEditPoint}
+                  />
+                </div>
                 <label className="block text-xs font-semibold">Preferred pickup date<input type="date" min={new Date().toISOString().slice(0, 10)} value={editForm.pickupDate} onChange={e => setEditForm(f => ({ ...f, pickupDate: e.target.value }))} className="field mt-1.5" required /></label>
               </div>
               <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setEditTarget(null)} className="rounded-lg border border-[#D9DFE7] px-4 py-3 text-sm font-semibold">Cancel</button><button disabled={busy} className="btn px-5 py-3 text-sm">{busy ? 'Saving…' : 'Save changes'}</button></div>
@@ -1175,12 +1701,20 @@ export default function DonorDashboard() {
                     <div><p className="text-[#5B6779]">Urgency</p><p className={`mt-1 text-sm font-bold ${r.urgency === 'Critical' ? 'text-rose-600' : r.urgency === 'High' ? 'text-orange-600' : 'text-amber-700'}`}>{r.urgency || 'Medium'}</p></div>
                     <div><p className="text-[#5B6779]">Needed by</p><p className="mt-1 font-semibold">{r.neededBy ? new Date(`${r.neededBy}T00:00:00`).toLocaleDateString('en-IN') : 'Flexible'}</p></div>
                     <div><p className="text-[#5B6779]">Posted</p><p className="mt-1 font-semibold">{r.createdAt ? new Date(r.createdAt).toLocaleDateString('en-IN') : 'Recently'}</p></div></div>
-                  <button onClick={() => { setSelectedRequest(r); setRequestDonateQuantity('1'); setRequestPickupAddress(''); setRequestPickupDate(''); }} className="btn mt-4 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm">Donate to this need <ArrowUpRight size={16} /></button></article>)}</div>}
-            {selectedRequest && <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitNgoNeedDonation} className="w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
+                  <button onClick={() => { setSelectedRequest(r); setRequestDonateQuantity('1'); setRequestPickupAddress(''); setRequestPickupPoint(null); setRequestPickupDate(''); }} className="btn mt-4 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm">Donate to this need <ArrowUpRight size={16} /></button></article>)}</div>}
+            {selectedRequest && <div className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitNgoNeedDonation} className="my-auto w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
               <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Donation pledge</p><h3 className="dh mt-1 text-xl font-bold">{selectedRequest.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">For {selectedRequest.ngoName || 'verified NGO'} · {fmtQty(selectedRequest.remainingQuantity, getUnit(selectedRequest))} remaining</p></div><button type="button" onClick={() => setSelectedRequest(null)} className="rounded-lg p-2 hover:bg-slate-100"><X size={18} /></button></div>
               <div className="mt-5 space-y-4">
                 <label className="block text-xs font-semibold">Quantity to donate ({getUnit(selectedRequest)})<input type="number" min="1" max={selectedRequest.remainingQuantity} value={requestDonateQuantity} onChange={e => setRequestDonateQuantity(e.target.value)} className="field mt-1.5" required /></label>
-                <label className="block text-xs font-semibold">Your pickup address<input value={requestPickupAddress} onChange={e => setRequestPickupAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode" className="field mt-1.5" required /></label>
+                <div>
+                  <p className="mb-1.5 text-xs font-semibold">Your pickup address</p>
+                  <PickupLocationPicker
+                    address={requestPickupAddress}
+                    onAddressChange={setRequestPickupAddress}
+                    point={requestPickupPoint}
+                    onPointChange={setRequestPickupPoint}
+                  />
+                </div>
                 <label className="block text-xs font-semibold">Preferred pickup date<input type="date" min={new Date().toISOString().slice(0, 10)} value={requestPickupDate} onChange={e => setRequestPickupDate(e.target.value)} className="field mt-1.5" required /></label></div>
               <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setSelectedRequest(null)} className="rounded-lg border border-[#D9DFE7] px-4 py-3 text-sm font-semibold">Cancel</button><button disabled={busy} className="btn px-5 py-3 text-sm">{busy ? 'Submitting…' : 'Confirm donation'}</button></div>
               <p className="mt-3 text-[11px] text-[#5B6779]">Your pledge is saved as a donor donation and awaits review.</p></form></div>}
@@ -1220,6 +1754,15 @@ export default function DonorDashboard() {
                     <p className="mt-3 text-[11px] text-[#5B6779]">Only the organization name, area and phone are shared. Other personal details stay private.</p>
                   </div>
 
+                  <div className="mt-3 overflow-hidden rounded-xl border border-[#D9DFE7] bg-[#F6F8FB]">
+                    <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+                      <p className="inline-flex items-center gap-2 text-xs font-semibold"><MapPin size={14} className="text-[#F26B1D]"/> Your pickup location</p>
+                      <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent((s?.pickupLatitude != null && s?.pickupLongitude != null) ? `${s.pickupLatitude},${s.pickupLongitude}` : (d.pickupLatitude != null && d.pickupLongitude != null) ? `${d.pickupLatitude},${d.pickupLongitude}` : (s?.pickupAddress || d.pickupAddress || r.location || 'India'))}`} target="_blank" rel="noreferrer" className="text-[11px] font-semibold text-[#2F5BEA] hover:underline">Open in Google Maps</a>
+                    </div>
+                    <p className="px-3 pb-2 text-[11px] text-[#5B6779]">{s?.pickupAddress || d.pickupAddress || 'Pickup address not added yet'}</p>
+                    <iframe title={`Pickup location map for ${d.itemName}`} src={`https://maps.google.com/maps?q=${encodeURIComponent((s?.pickupLatitude != null && s?.pickupLongitude != null) ? `${s.pickupLatitude},${s.pickupLongitude}` : (d.pickupLatitude != null && d.pickupLongitude != null) ? `${d.pickupLatitude},${d.pickupLongitude}` : (s?.pickupAddress || d.pickupAddress || r.location || 'India'))}&z=16&output=embed`} className="h-52 w-full border-0" loading="lazy" referrerPolicy="no-referrer-when-downgrade" />
+                  </div>
+
                   <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
                     <div className="rounded-lg bg-[#F6F8FB] p-3"><p className="text-[#5B6779]">Matched quantity</p><p className="dh mt-1 text-xl font-bold tabular-nums">{fmtQty(m.matchedQty, getUnit(d))}</p></div>
                     <div className="rounded-lg bg-[#F6F8FB] p-3"><p className="text-[#5B6779]">Urgency · needed by</p><p className={`mt-1 text-sm font-bold ${r.urgency === 'Critical' ? 'text-rose-600' : r.urgency === 'High' ? 'text-orange-600' : 'text-amber-700'}`}>{r.urgency || 'Medium'} <span className="font-medium text-[#5B6779]">· {r.neededBy ? new Date(`${r.neededBy}T00:00:00`).toLocaleDateString('en-IN') : 'Flexible'}</span></p></div>
@@ -1239,10 +1782,25 @@ export default function DonorDashboard() {
                   <button onClick={() => openSchedule(m)} className={`mt-4 flex w-full items-center justify-center gap-2 px-4 py-3 text-sm ${s && s.status !== 'Rejected' ? 'rounded-lg border border-[#D9DFE7] font-semibold hover:bg-slate-50' : 'btn'}`}><CalendarClock size={16} /> {!s ? 'Schedule pickup & send to NGO' : s.status === 'Rejected' ? 'Schedule a new pickup' : 'Reschedule pickup'}</button>
                 </div></article>; })}</div>}
 
-            {scheduleTarget && <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitSchedule} className="w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
+            {scheduleTarget && <div className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"><form onSubmit={submitSchedule} className="my-auto w-full max-w-lg rounded-xl bg-white p-6 shadow-2xl">
               <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold text-[#F26B1D]">Schedule delivery</p><h3 className="dh mt-1 text-xl font-bold">{scheduleTarget.donation.itemName}</h3><p className="mt-1 text-xs text-[#5B6779]">Pickup for {scheduleTarget.request.ngoName || 'verified NGO'} · {fmtQty(scheduleTarget.matchedQty, getUnit(scheduleTarget.donation))}</p></div><button type="button" onClick={() => setScheduleTarget(null)} className="rounded-lg p-2 hover:bg-slate-100"><X size={18} /></button></div>
               <div className="mt-5 space-y-4">
-                <label className="block text-xs font-semibold">Pickup location<input value={schedAddress} onChange={e => setSchedAddress(e.target.value)} minLength={5} maxLength={300} placeholder="Street, city, pincode" className="field mt-1.5" required /></label>
+                <div>
+                  <p className="mb-1.5 text-xs font-semibold">Pickup location</p>
+                  <AddressAutocomplete
+                    value={schedAddress}
+                    onChange={value => { setSchedAddress(value); setSchedPoint(null); setSchedLocationError(''); }}
+                    onSelect={hit => { setSchedAddress(hit.address); setSchedPoint({ latitude: hit.latitude, longitude: hit.longitude }); setSchedLocationError(''); }}
+                    required
+                    placeholder="Start typing: area, street, city or PIN code"
+                  />
+                  <button type="button" onClick={useScheduleLiveLocation} disabled={schedLocating} className="mt-2 inline-flex items-center gap-2 rounded-lg bg-[#F26B1D] px-3 py-2 text-xs font-bold text-white transition hover:bg-[#DE5C13] disabled:cursor-not-allowed disabled:opacity-60"><MapPin size={14}/>{schedLocating ? 'Detecting live location…' : 'Use Live Location'}</button>
+                  {schedLocationError && <p role="status" className={`mt-2 text-xs font-medium ${schedLocationError.startsWith('Precise GPS') ? 'text-emerald-700' : 'text-rose-600'}`}>{schedLocationError}</p>}
+                  {(schedPoint || schedAddress.trim().length >= 5) && <div className="mt-3 overflow-hidden rounded-xl border border-[#D9DFE7] bg-[#F6F8FB]">
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs font-semibold"><span className="inline-flex items-center gap-2"><MapPin size={13} className="text-[#F26B1D]"/> Pickup map preview</span>{schedPoint && <span className="text-[10px] font-medium text-emerald-700">Coordinates selected</span>}</div>
+                    <iframe title="Donor pickup location map" src={`https://maps.google.com/maps?q=${encodeURIComponent(schedPoint ? `${schedPoint.latitude},${schedPoint.longitude}` : schedAddress)}&z=16&output=embed`} className="h-52 w-full border-0" loading="lazy" referrerPolicy="no-referrer-when-downgrade" />
+                  </div>}
+                </div>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <label className="block text-xs font-semibold">Pickup date<input type="date" min={new Date().toISOString().slice(0, 10)} value={schedDate} onChange={e => setSchedDate(e.target.value)} className="field mt-1.5" required /></label>
                   <label className="block text-xs font-semibold">Pickup time<input type="time" value={schedTime} onChange={e => setSchedTime(e.target.value)} className="field mt-1.5" required /></label>
