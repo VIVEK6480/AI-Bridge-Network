@@ -175,6 +175,9 @@ async function initializeDatabase(): Promise<void> {
   await pool.query(`ALTER TABLE ngo_requests ADD COLUMN IF NOT EXISTS contact_phone TEXT NULL`);
   // Unit of the requested quantity (kg, litre, pcs...). Old rows default to 'pcs'.
   await pool.query(`ALTER TABLE ngo_requests ADD COLUMN IF NOT EXISTS unit TEXT NOT NULL DEFAULT 'pcs' CHECK (unit IN (${UNIT_SQL_LIST}))`);
+  // Persist the selected NGO request destination coordinates for map display and proximity matching.
+  await pool.query(`ALTER TABLE ngo_requests ADD COLUMN IF NOT EXISTS location_latitude DOUBLE PRECISION NULL`);
+  await pool.query(`ALTER TABLE ngo_requests ADD COLUMN IF NOT EXISTS location_longitude DOUBLE PRECISION NULL`);
   await pool.query(`CREATE INDEX IF NOT EXISTS ngo_requests_category_status_idx ON ngo_requests(category, status)`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS ngo_request_donations (
@@ -603,6 +606,68 @@ async function runChain(call: (p: Provider, s: AbortSignal) => Promise<Feature[]
   });
 }
 
+// ---------------------------------------------------------------- parallel search (fast response + multi-provider accuracy)
+// Search all healthy providers together. Return after a short merge window once a useful
+// answer arrives, so Photon/Geoapify can provide speed while Nominatim can improve coverage.
+function searchPrecisionScore(f: Feature, q: string): number {
+  const p = f.properties || {};
+  const label = String(p.label || '').toLowerCase();
+  const name = String(p.name || '').toLowerCase();
+  const query = q.toLowerCase();
+  let score = 0;
+  if (name === query) score += 9;
+  else if (name.startsWith(query)) score += 6;
+  else if (name.includes(query)) score += 3;
+  if (label.includes(query)) score += 2;
+  if (p.housenumber) score += 3;
+  if (p.street) score += 2;
+  if (p.postcode) score += 1.5;
+  if (p.city) score += 1;
+  if (p.state) score += 0.5;
+  return score;
+}
+async function searchBest(q: string, bias: Bias): Promise<{ features: Feature[]; provider: string }> {
+  const live = chain.filter((p) => !isOpen(p.name));
+  const providers = live.length ? live : chain;
+  const controllers = providers.map(() => new AbortController());
+  const answers: { provider: string; features: Feature[] }[] = [];
+  const startedAt = Date.now();
+  let firstUsefulAt = 0;
+  await Promise.race([
+    Promise.all(providers.map(async (provider, index) => {
+      const ctrl = controllers[index];
+      const timeout = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+      try {
+        const features = await provider.search(q, bias, ctrl.signal);
+        recordOk(provider.name);
+        if (features.length) {
+          answers.push({ provider: provider.name, features });
+          if (!firstUsefulAt) firstUsefulAt = Date.now();
+        }
+      } catch (error: any) {
+        recordFail(provider.name);
+        if (error?.name !== 'AbortError') console.warn(`Geocode provider ${provider.name} failed:`, error?.message || error);
+      } finally { clearTimeout(timeout); }
+    })),
+    (async () => {
+      while (!firstUsefulAt && Date.now() - startedAt < TIMEOUT_MS) await new Promise((r) => setTimeout(r, 40));
+      if (firstUsefulAt) await new Promise((r) => setTimeout(r, 260));
+      else await new Promise((r) => setTimeout(r, TIMEOUT_MS));
+    })(),
+  ]);
+  controllers.forEach((controller) => controller.abort());
+  if (!answers.length) throw new Error('All geocode providers failed or returned no results');
+  const merged: Feature[] = [];
+  const seen = new Set<string>();
+  for (const answer of answers) for (const feature of answer.features) {
+    const [lon, lat] = feature.geometry.coordinates;
+    const key = `${String(feature.properties.label || '').toLowerCase()}|${lon.toFixed(4)},${lat.toFixed(4)}`;
+    if (!seen.has(key)) { seen.add(key); merged.push(feature); }
+  }
+  const provider = answers.sort((a, b) => Math.max(...b.features.map((f) => searchPrecisionScore(f, q))) - Math.max(...a.features.map((f) => searchPrecisionScore(f, q)) ))[0].provider;
+  return { features: merged, provider };
+}
+
 // ---------------------------------------------------------------- precise reverse geocoding (live location)
 // How precise is one address? house number > street > area > city. Used to pick the best answer.
 function precisionScore(f: Feature): number {
@@ -769,7 +834,7 @@ function registerGeocodeRoutes(server: express.Express): void {
     const key = `s:${q.toLowerCase()}|${bias ? `${bias.lat.toFixed(1)},${bias.lon.toFixed(1)}` : '-'}`;
     try {
       const result = await cached(key, async () => {
-        const { features, provider } = await runChain((p, s) => p.search(q, bias, s));
+        const { features, provider } = await searchBest(q, bias);
         return { features: rank(features, q, bias), provider };
       });
       res.set('Cache-Control', 'public, max-age=300');
@@ -1478,8 +1543,14 @@ const ngoRequestSchema = z.object({
   urgency: z.enum(['Low', 'Medium', 'High', 'Critical']).default('Medium'),
   neededBy: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   location: z.string().trim().min(3).max(300),
+  latitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  longitude: z.number().finite().min(-180).max(180).nullable().optional(),
   phone: z.string().trim().regex(/^\d{10}$/, 'Enter a valid 10-digit phone number.'),
   notes: z.string().trim().max(2000).nullable().optional(),
+}).superRefine((value, ctx) => {
+  const hasLat = value.latitude !== undefined && value.latitude !== null;
+  const hasLon = value.longitude !== undefined && value.longitude !== null;
+  if (hasLat !== hasLon) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Location latitude and longitude must be provided together.' });
 });
 
 app.get('/api/ngo/requests', authenticate, requireRole('ngo'), async (req: AuthedRequest, res, next) => {
@@ -1487,7 +1558,7 @@ app.get('/api/ngo/requests', authenticate, requireRole('ngo'), async (req: Authe
     const result = await pool.query(
       `SELECT r.id, r.item_name AS "itemName", r.category, r.quantity, r.unit,
               rc.got AS "receivedQuantity", GREATEST(r.quantity - rc.got, 0) AS "remainingQuantity", r.urgency,
-              TO_CHAR(r.needed_by, 'YYYY-MM-DD') AS "neededBy", r.location, r.contact_phone AS "phone", r.notes, r.status,
+              TO_CHAR(r.needed_by, 'YYYY-MM-DD') AS "neededBy", r.location, r.location_latitude AS latitude, r.location_longitude AS longitude, r.contact_phone AS "phone", r.notes, r.status,
               r.created_at AS "createdAt"
        FROM ngo_requests r ${RECEIVED_JOIN}
        WHERE r.ngo_id = $1 ORDER BY r.created_at DESC`,
@@ -1509,12 +1580,12 @@ app.post('/api/ngo/requests', authenticate, requireRole('ngo'), async (req: Auth
       if (!dateCheck.rows[0]?.valid) return res.status(400).json({ message: 'Needed-by date must be today or a future date.' });
     }
     const result = await pool.query(
-      `INSERT INTO ngo_requests (ngo_id, item_name, category, quantity, unit, urgency, needed_by, location, contact_phone, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      `INSERT INTO ngo_requests (ngo_id, item_name, category, quantity, unit, urgency, needed_by, location, location_latitude, location_longitude, contact_phone, notes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        RETURNING id, item_name AS "itemName", category, quantity, unit, 0 AS "receivedQuantity", quantity AS "remainingQuantity", urgency,
-                 TO_CHAR(needed_by, 'YYYY-MM-DD') AS "neededBy", location, contact_phone AS "phone", notes, status,
+                 TO_CHAR(needed_by, 'YYYY-MM-DD') AS "neededBy", location, location_latitude AS latitude, location_longitude AS longitude, contact_phone AS "phone", notes, status,
                  created_at AS "createdAt"`,
-      [req.auth!.id, data.itemName, data.category, data.quantity, data.unit, data.urgency, data.neededBy || null, data.location, data.phone, data.notes || null]
+      [req.auth!.id, data.itemName, data.category, data.quantity, data.unit, data.urgency, data.neededBy || null, data.location, data.latitude ?? null, data.longitude ?? null, data.phone, data.notes || null]
     );
     return res.status(201).json({ message: 'Donation request saved successfully.', request: result.rows[0] });
   } catch (error) { next(error); }
@@ -1568,16 +1639,16 @@ app.put('/api/ngo/requests/:id', authenticate, requireRole('ngo'), async (req: A
 
     await client.query(
       `UPDATE ngo_requests SET item_name = $3, category = $4, quantity = $5, unit = $6, urgency = $7,
-              needed_by = $8, location = $9, contact_phone = $10, notes = $11, updated_at = NOW()
+              needed_by = $8, location = $9, location_latitude = $10, location_longitude = $11, contact_phone = $12, notes = $13, updated_at = NOW()
        WHERE id = $1 AND ngo_id = $2`,
-      [current.id, req.auth!.id, data.itemName, data.category, data.quantity, data.unit, data.urgency, data.neededBy || null, data.location, data.phone, data.notes || null]
+      [current.id, req.auth!.id, data.itemName, data.category, data.quantity, data.unit, data.urgency, data.neededBy || null, data.location, data.latitude ?? null, data.longitude ?? null, data.phone, data.notes || null]
     );
     // The target quantity may have changed, so recheck Fulfilled / open.
     await syncRequestStatus(client, current.id);
     const updated = await client.query(
       `SELECT r.id, r.item_name AS "itemName", r.category, r.quantity, r.unit,
               rc.got AS "receivedQuantity", GREATEST(r.quantity - rc.got, 0) AS "remainingQuantity", r.urgency,
-              TO_CHAR(r.needed_by, 'YYYY-MM-DD') AS "neededBy", r.location, r.contact_phone AS "phone", r.notes, r.status,
+              TO_CHAR(r.needed_by, 'YYYY-MM-DD') AS "neededBy", r.location, r.location_latitude AS latitude, r.location_longitude AS longitude, r.contact_phone AS "phone", r.notes, r.status,
               r.created_at AS "createdAt"
        FROM ngo_requests r ${RECEIVED_JOIN} WHERE r.id = $1`,
       [current.id]

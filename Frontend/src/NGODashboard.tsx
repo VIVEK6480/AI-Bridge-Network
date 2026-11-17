@@ -11,6 +11,7 @@ type RequestStatus = 'Pending' | 'Approved' | 'Rejected' | 'Fulfilled' | 'Cancel
 type NgoRequest = {
   id: string; itemName: string; category: string; quantity: number; unit?: string; receivedQuantity?: number; remainingQuantity?: number;
   urgency: 'Low' | 'Medium' | 'High' | 'Critical'; neededBy: string | null; location: string;
+  latitude?: number | null; longitude?: number | null;
   notes: string | null; phone?: string; status: RequestStatus; createdAt: string;
 };
 type ScheduleStatus = 'Pending' | 'Confirmed' | 'Rejected';
@@ -90,6 +91,8 @@ function NgoPickupLocationPicker({ address, onAddressChange, point, onPointChang
   const [searching, setSearching] = useState(false);
   const [locating, setLocating] = useState(false);
   const [error, setError] = useState('');
+  const [searchNonce, setSearchNonce] = useState(0);
+  const [searchMessage, setSearchMessage] = useState('');
   useEffect(() => {
     const q = address.trim();
     if (q.length < 3 || point) { setSuggestions([]); setOpen(false); return; }
@@ -97,7 +100,8 @@ function NgoPickupLocationPicker({ address, onAddressChange, point, onPointChang
     const timer = window.setTimeout(async () => {
       setSearching(true);
       try {
-        const response = await fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lang=en&limit=7`);
+        const response = await fetch(`${API_BASE}/api/geocode/search?q=${encodeURIComponent(q)}`, { headers: { Accept: 'application/json' } });
+        if (!response.ok) throw new Error('Address search failed');
         const data = await response.json();
         if (!cancelled) {
           setSuggestions((data.features || []).filter((f: any) => {
@@ -105,22 +109,23 @@ function NgoPickupLocationPicker({ address, onAddressChange, point, onPointChang
             return Array.isArray(c) && Number.isFinite(Number(c[0])) && Number.isFinite(Number(c[1]));
           }));
           setOpen(true);
+          setSearchMessage((data.features || []).length ? '' : 'No exact match found. Add area, city or PIN code and search again.');
         }
       } catch { if (!cancelled) setError('Address search is unavailable. Try another address or use live GPS.'); }
       finally { if (!cancelled) setSearching(false); }
     }, 350);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [address, point]);
+  }, [address, point, searchNonce]);
   const labelFor = (f: any) => {
     const p = f?.properties || {};
-    return [p.name, p.street, p.suburb, p.city || p.town || p.village, p.state, p.postcode, p.country]
-      .filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(', ');
+    return String(p.label || [p.name, p.street, p.suburb, p.city || p.town || p.village, p.state, p.postcode, p.country]
+      .filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(', '));
   };
   function choose(f: any) {
     const [longitude, latitude] = f.geometry.coordinates;
     onAddressChange(labelFor(f) || `${latitude}, ${longitude}`);
     onPointChange({ latitude: Number(latitude), longitude: Number(longitude) });
-    setSuggestions([]); setOpen(false); setError('');
+    setSuggestions([]); setOpen(false); setError(''); setSearchMessage('');
   }
   async function useLive() {
     if (!navigator.geolocation) { setError('This browser does not support GPS location.'); return; }
@@ -128,8 +133,8 @@ function NgoPickupLocationPicker({ address, onAddressChange, point, onPointChang
     navigator.geolocation.getCurrentPosition(async position => {
       const latitude = position.coords.latitude, longitude = position.coords.longitude;
       try {
-        const response = await fetch(`https://photon.komoot.io/reverse?lat=${latitude}&lon=${longitude}&lang=en`);
-        const data = await response.json().catch(() => ({}));
+        const response = await fetch(`${API_BASE}/api/geocode/reverse?lat=${latitude}&lon=${longitude}`);
+        const data = response.ok ? await response.json().catch(() => ({})) : {};
         const label = labelFor(data?.features?.[0]) || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
         onAddressChange(label); onPointChange({ latitude, longitude });
       } catch {
@@ -143,14 +148,20 @@ function NgoPickupLocationPicker({ address, onAddressChange, point, onPointChang
   }
   return <div className="mt-3">
     <label className="block text-xs font-semibold text-slate-800">NGO destination address</label>
-    <div className="relative mt-1.5">
-      <input value={address} onChange={e => { onAddressChange(e.target.value); onPointChange(null); setError(''); }} onFocus={() => suggestions.length && setOpen(true)}
-        placeholder="Search NGO destination address, area or PIN code" className="field" autoComplete="off" />
+    <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
+      <div className="relative min-w-0 flex-1">
+      <input value={address} onChange={e => { onAddressChange(e.target.value); onPointChange(null); setError(''); setSearchMessage(''); }} onFocus={() => suggestions.length && setOpen(true)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); if (address.trim().length >= 3) { setOpen(true); setSearchNonce(v => v + 1); } } }}
+        placeholder="Search NGO address, area, landmark or PIN code" className="field" autoComplete="off" />
       {open && suggestions.length > 0 && <div className="absolute left-0 right-0 top-full z-[90] mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1 shadow-xl">
         {suggestions.map((f, i) => <button key={`${f.geometry.coordinates.join(',')}-${i}`} type="button" onMouseDown={e => e.preventDefault()} onClick={() => choose(f)}
           className="block w-full rounded-md px-3 py-2 text-left text-xs hover:bg-emerald-50"><b className="block">{labelFor(f).split(',')[0] || 'Location'}</b><span className="text-slate-500">{labelFor(f)}</span></button>)}
       </div>}
-      {searching && <p className="mt-1 text-[10px] text-slate-500">Searching locations…</p>}
+      {searching && <p className="mt-1 text-[10px] text-slate-500">Searching map locations…</p>}
+      {searchMessage && !searching && <p className="mt-1 text-[10px] text-amber-700">{searchMessage}</p>}
+      </div>
+      <button type="button" disabled={searching || address.trim().length < 3} onClick={() => { setError(''); setSearchMessage(''); setOpen(true); setSearchNonce(v => v + 1); }} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-[#0F9D8A] bg-white px-4 py-2.5 text-xs font-bold text-[#0F766E] hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50">
+        <Search size={14}/>{searching ? 'Searching…' : 'Search on Map'}
+      </button>
     </div>
     <button type="button" onClick={() => void useLive()} disabled={locating} className="mt-2 inline-flex items-center gap-2 rounded-lg bg-[#0F9D8A] px-3 py-2 text-xs font-semibold text-white disabled:opacity-60">
       <MapPin size={14}/>{locating ? 'Detecting live location…' : 'Use Live Location'}
@@ -403,6 +414,7 @@ export default function NGODashboard() {
   const [proofKind, setProofKind] = useState<ProofKind>('Delivered');
   const [proofBusy, setProofBusy] = useState<string | null>(null); // "<scheduleId>:<kind>" while uploading from a card
   const [form, setForm] = useState(EMPTY_FORM);
+  const [requestLocationPoint, setRequestLocationPoint] = useState<{ latitude: number; longitude: number } | null>(null);
   const [editingRequest, setEditingRequest] = useState<NgoRequest | null>(null);
   const [ngoAddress, setNgoAddress] = useState('');
   const [ngoLatitude, setNgoLatitude] = useState<number | null>(null);
@@ -518,7 +530,7 @@ export default function NGODashboard() {
     if (!/^\d{10}$/.test(form.phone.trim())) { setNotice({ kind: 'error', text: 'Enter a valid 10-digit phone number.' }); return; }
     setBusy(true);
     try {
-      const payload = { itemName: form.itemName.trim(), category: form.category, quantity: qty, unit: form.unit, urgency: form.urgency, neededBy: form.neededBy || null, location: form.location.trim(), phone: form.phone.trim(), notes: form.notes.trim() || null };
+      const payload = { itemName: form.itemName.trim(), category: form.category, quantity: qty, unit: form.unit, urgency: form.urgency, neededBy: form.neededBy || null, location: form.location.trim(), latitude: requestLocationPoint?.latitude ?? null, longitude: requestLocationPoint?.longitude ?? null, phone: form.phone.trim(), notes: form.notes.trim() || null };
       const result = await api<{ message?: string; request?: NgoRequest }>(editingRequest ? `/api/ngo/requests/${encodeURIComponent(editingRequest.id)}` : '/api/ngo/requests', {
         method: editingRequest ? 'PUT' : 'POST', body: JSON.stringify(payload),
       });
@@ -527,7 +539,7 @@ export default function NGODashboard() {
         setRequests(c => editingRequest ? c.map(r => r.id === editingRequest.id ? withUnit({ ...r, ...result.request!, unit: (result.request as any).unit || form.unit }) : r) : [{ receivedQuantity: 0, remainingQuantity: qty, ...result.request!, unit: (result.request as any).unit || form.unit }, ...c]);
       } else await loadData('silent');
       const wasEditing = !!editingRequest;
-      setForm(EMPTY_FORM); setEditingRequest(null);
+      setForm(EMPTY_FORM); setRequestLocationPoint(null); setEditingRequest(null);
       setNotice({ kind: 'success', text: result.message || (wasEditing ? 'Request updated successfully.' : 'Request submitted successfully.') });
       setSection('My Requests');
     } catch (error) { setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'Request could not be submitted.' }); }
@@ -537,6 +549,7 @@ export default function NGODashboard() {
   function editRequest(item: NgoRequest) {
     setEditingRequest(item);
     setForm({ itemName: item.itemName, category: item.category, quantity: String(item.quantity), unit: item.unit || 'pcs', urgency: item.urgency, neededBy: item.neededBy || '', location: item.location, phone: item.phone || '', notes: item.notes || '' });
+    setRequestLocationPoint(item.latitude != null && item.longitude != null ? { latitude: Number(item.latitude), longitude: Number(item.longitude) } : null);
     setNotice(null); setSection('Create Request');
   }
 
@@ -810,10 +823,18 @@ export default function NGODashboard() {
                 <Field label="Urgency"><select value={form.urgency} onChange={e => change('urgency', e.target.value as typeof URGENCIES[number])} className="field">{URGENCIES.map(u => <option key={u}>{u}</option>)}</select></Field>
               </div>
               <Field label="Needed by (optional)"><input type="date" min={new Date().toISOString().slice(0, 10)} value={form.neededBy} onChange={e => change('neededBy', e.target.value)} className="field" /></Field>
-              <Field label="Delivery / pickup location"><div className="relative"><MapPin size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" /><input required minLength={3} maxLength={300} value={form.location} onChange={e => change('location', e.target.value)} placeholder="Organization address or collection point" className="field !pl-10" /></div></Field>
+              <div className="rounded-xl border border-[#D9DFE7] bg-white p-4 sm:p-5">
+                <NgoPickupLocationPicker
+                  address={form.location}
+                  onAddressChange={value => change('location', value)}
+                  point={requestLocationPoint}
+                  onPointChange={setRequestLocationPoint}
+                />
+                <p className="mt-2 text-[10px] text-[#5B6779]">Use Live Location or select an address suggestion to save accurate map coordinates with this request.</p>
+              </div>
               <Field label="Phone number"><input required type="tel" inputMode="numeric" pattern="[0-9]{10}" minLength={10} maxLength={10} value={form.phone} onChange={e => change('phone', e.target.value.replace(/\D/g, '').slice(0, 10))} placeholder="Enter 10-digit phone number" className="field" /></Field>
               <Field label="Notes (optional)"><textarea rows={4} maxLength={2000} value={form.notes} onChange={e => change('notes', e.target.value)} placeholder="Sizes, quality requirements, intended use…" className="field resize-y" /></Field>
-              <div className="flex flex-col-reverse justify-end gap-3 border-t border-[#E4E9F0] pt-5 sm:flex-row"><button type="button" className="ghost px-4 py-2.5" onClick={() => { setForm(EMPTY_FORM); setEditingRequest(null); setSection(editingRequest ? 'My Requests' : 'Dashboard'); }}>Cancel</button><button disabled={busy} className="btn inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm">{busy ? <RefreshCw size={16} className="animate-spin" /> : editingRequest ? <Check size={16} /> : <Plus size={16} />}{busy ? (editingRequest ? 'Saving…' : 'Submitting…') : (editingRequest ? 'Save changes' : 'Submit request')}</button></div>
+              <div className="flex flex-col-reverse justify-end gap-3 border-t border-[#E4E9F0] pt-5 sm:flex-row"><button type="button" className="ghost px-4 py-2.5" onClick={() => { setForm(EMPTY_FORM); setRequestLocationPoint(null); setEditingRequest(null); setSection(editingRequest ? 'My Requests' : 'Dashboard'); }}>Cancel</button><button disabled={busy} className="btn inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm">{busy ? <RefreshCw size={16} className="animate-spin" /> : editingRequest ? <Check size={16} /> : <Plus size={16} />}{busy ? (editingRequest ? 'Saving…' : 'Submitting…') : (editingRequest ? 'Save changes' : 'Submit request')}</button></div>
             </form>
           </section>}
 
